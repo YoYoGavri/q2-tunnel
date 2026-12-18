@@ -8,8 +8,9 @@ q2-tunnel includes or adapts:
 - q2-subsonic (https://github.com/andsuor/q2-subsonic), MIT, through q2-tailscale: the launcher's shape,
   the packaging and the Q2SPOT/1 framing.
 - wireguard-go (https://git.zx2c4.com/wireguard-go), MIT, with gVisor's network stack (Apache-2.0): the
-  tunnel itself. "WireGuard" and the "WireGuard" logo are registered trademarks of Jason A. Donenfeld.
-  This project is not affiliated with or endorsed by the WireGuard project.
+  tunnel itself. A copy is in third_party/wireguard-go, patched for the Q2's memory (PATCHED.md there).
+  "WireGuard" and the "WireGuard" logo are registered trademarks of Jason A. Donenfeld. This project
+  is not affiliated with or endorsed by the WireGuard project.
 
 It is a card app for Q2 Pod (https://github.com/DiamondBond/q2-pod), by DiamondBond and the Q2 Pod
 community. The licences of everything in the binary are in LICENSES.txt beside it on the card

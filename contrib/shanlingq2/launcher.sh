@@ -11,6 +11,10 @@ T=${Q2TUN_TMP:-/tmp}
 pid=$T/q2-tunnel
 [ -f "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null && exit 0
 dir=$(cd "$(dirname "$0")" && pwd)
+# The tunnel runs below the player and the screen: when the Q2 is busy (a song downloading through it),
+# they get the CPU first and stay responsive, and the tunnel takes what's left.
+NICE=
+command -v nice >/dev/null 2>&1 && NICE="nice -n 10"
 if [ -s "$T/q2-tunnel.crash" ]; then
     cat "$T/q2-tunnel.crash" >> "$dir/log.txt"
     rm -f "$T/q2-tunnel.crash"
@@ -26,7 +30,7 @@ fi
     trap '[ -n "$child" ] && kill -TERM $child 2>/dev/null && { (sleep 2; kill -KILL $child) 2>/dev/null & w=$!; wait $child; kill $w 2>/dev/null; }; rm -f "$pid" "$T/q2-tunnel.err" "$T/q2-tunnel.state"; exit 0' TERM INT
     delay=5
     while :; do
-        "$dir/q2-tunnel" -dir "$dir" 2>"$T/q2-tunnel.err" &
+        $NICE "$dir/q2-tunnel" -dir "$dir" 2>"$T/q2-tunnel.err" &
         child=$!
         wait $child
         code=$? child=
