@@ -1,0 +1,365 @@
+package pages
+
+import (
+	"context"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"q2-tunnel/internal/app"
+	"q2-tunnel/internal/conf"
+	"q2-tunnel/internal/homenet"
+	"q2-tunnel/internal/q2spot"
+	"q2-tunnel/internal/settings"
+	"q2-tunnel/internal/store"
+	"q2-tunnel/internal/tunnel"
+)
+
+type fakeApp struct {
+	view     app.View
+	removed  []netip.Addr
+	forgot   []int
+	config   bool // Forget Config done
+	mtu      *int
+	probes   []app.Probe
+	checkMsg string
+}
+
+func (f *fakeApp) View() app.View      { return f.view }
+func (f *fakeApp) SetOn(on bool) error { return nil }
+func (f *fakeApp) Import(name string) (string, error) {
+	return "Set up: " + name + " deleted from the card", nil
+}
+func (f *fakeApp) Forget() error                    { f.config = true; return nil }
+func (f *fakeApp) AddHost(s string) (string, error) { return "Added " + s, nil }
+func (f *fakeApp) RemoveHost(h netip.Addr) error    { f.removed = append(f.removed, h); return nil }
+func (f *fakeApp) AddHome() (string, error)         { return "Saved as a home Wi-Fi", nil }
+func (f *fakeApp) RemoveHome(i int) error           { f.forgot = append(f.forgot, i); return nil }
+func (f *fakeApp) SetPorts(string) error            { return nil }
+func (f *fakeApp) SetMTU(m int) error               { f.mtu = &m; return nil }
+func (f *fakeApp) Check(context.Context) ([]app.Probe, string) {
+	return f.probes, f.checkMsg
+}
+func (f *fakeApp) WifiHoldStatus() (string, time.Duration) { return "off", 0 }
+func (f *fakeApp) SetWifiHold(string) error                { return nil }
+
+const cfgText = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.8.0.9/24\n" +
+	"[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nEndpoint = home.example.org:51820\n" +
+	"AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n"
+
+// the firmware's words in these tests: everything the pages use
+const allCaps = "switch fieldtext wifihold options"
+
+var (
+	home  = homenet.Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff"}
+	cafe  = homenet.Network{SSID: "Cafe", Gateway: "11:22:33:44:55:66"}
+	encre = netip.MustParseAddr("192.168.1.200")
+)
+
+type rig struct {
+	app *fakeApp
+	h   q2spot.Handler
+	dir string
+	now *time.Time
+}
+
+func newRig(t *testing.T, v app.View, caps string, s settings.Settings) rig {
+	t.Helper()
+	root := t.TempDir()
+	dir := filepath.Join(root, ".tunnel")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "q2app"), []byte("name=Home Tunnel\nrow=network\nwifi=1\nroot=1\n"), 0o644)
+	settings.Save(dir, s)
+	now := time.Unix(10000, 0)
+	f := &fakeApp{view: v}
+	h := Handler(Deps{App: f, Dir: dir, Stop: func() {}, Caps: func() string { return caps },
+		Now: func() time.Time { return now }, Version: "q2-v0.1"})
+	return rig{f, h, dir, &now}
+}
+
+func cfg(t *testing.T) *conf.Config {
+	t.Helper()
+	c, err := conf.Parse(cfgText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func titles(r q2spot.Reply) []string {
+	var s []string
+	for _, row := range r.Rows {
+		s = append(s, row.Title)
+	}
+	return s
+}
+
+func lines(r q2spot.Reply) string {
+	var s []string
+	for _, row := range r.Rows {
+		s = append(s, row.Title+"|"+row.Subtitle)
+	}
+	return strings.Join(s, "\n")
+}
+
+func row(t *testing.T, r q2spot.Reply, title string) q2spot.Row {
+	t.Helper()
+	for _, x := range r.Rows {
+		if x.Title == title {
+			return x
+		}
+	}
+	t.Fatalf("no row %q in\n%s", title, lines(r))
+	return q2spot.Row{}
+}
+
+// Everything is on the first page, in the order it's used, and nothing is a Settings submenu.
+func TestMenuIsFlat(t *testing.T) {
+	now := time.Unix(10000, 0)
+	v := app.View{Mode: app.Away, Config: cfg(t), MTU: 1280, Here: homenet.Here{Network: home},
+		Tunnel: tunnel.Status{Up: true, LastHandshake: now.Add(-12 * time.Second)}, Claimed: []netip.Addr{encre}}
+	r := newRig(t, v, allCaps, settings.Settings{Hosts: []netip.Addr{encre}, Ports: []uint16{8687, 1704}, Homes: []homenet.Network{home}})
+	m := r.h("menu", nil)
+	want := []string{"Home Tunnel", "Connected", "Check Connection", "Home Servers", "Extra Ports:", "Home Wi-Fi",
+		"Start with Wi-Fi", "Keep Wi-Fi On", "Packet Size", "Tunnel Config", "About"}
+	if m.Message != "refresh" || !reflect.DeepEqual(titles(m), want) {
+		t.Fatalf("message %q, rows\n%s", m.Message, lines(m))
+	}
+	for title, sub := range map[string]string{
+		"Connected":     "Last handshake 12 s ago",
+		"Home Servers":  "192.168.1.200",
+		"Extra Ports:":  "8687, 1704",
+		"Home Wi-Fi":    "Home · on it now",
+		"Packet Size":   "Automatic · 1280",
+		"Tunnel Config": "home.example.org:51820",
+		"About":         "q2-v0.1",
+	} {
+		if got := row(t, m, title).Subtitle; got != sub {
+			t.Errorf("%s: %q, want %q", title, got, sub)
+		}
+	}
+	if p := row(t, m, "Extra Ports:"); p.Kind != "field" || p.Position != "8687,1704" {
+		t.Fatalf("ports %+v", p)
+	}
+	for _, x := range m.Rows {
+		if x.URI == "settings" {
+			t.Fatal("a Settings submenu")
+		}
+	}
+	if r := r.h("settings", nil); r.Status != "unsupported" {
+		t.Fatalf("settings: %+v", r)
+	}
+}
+
+func TestMenuNotSetUp(t *testing.T) {
+	r := newRig(t, app.View{Mode: app.NotSetUp}, "switch", settings.Settings{})
+	m := r.h("menu", nil)
+	if got := lines(m); !strings.Contains(got, "Not set up|Copy your tunnel's .conf file to the card, then Set Up below") ||
+		!strings.Contains(got, "Set Up|") || !strings.Contains(got, "Home Servers|Add your server's address") ||
+		!strings.Contains(got, "Extra Ports:|None") || !strings.Contains(got, "Home Wi-Fi|Not set: choose it at home") ||
+		!strings.Contains(got, "Tunnel Config|Not set up") || strings.Contains(got, "Keep Wi-Fi On") {
+		t.Fatalf("%s", got)
+	}
+	if p := row(t, m, "Extra Ports:"); p.Position != "" {
+		t.Fatalf("no fieldtext, yet a starting text: %+v", p)
+	}
+}
+
+// Until both are done, the status row says what to do next.
+func TestStatusNextSteps(t *testing.T) {
+	now := time.Unix(10000, 0)
+	fresh := tunnel.Status{Up: true, LastHandshake: now.Add(-3 * time.Second)}
+	for _, tc := range []struct {
+		v    app.View
+		s    settings.Settings
+		want string
+	}{
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: fresh}, settings.Settings{}, "Almost set up|Next: add your home server's address under Home Servers"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: fresh}, settings.Settings{Hosts: []netip.Addr{encre}}, "Connected|Next: at home, choose Home Wi-Fi below"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: fresh}, settings.Settings{Hosts: []netip.Addr{encre}, Homes: []homenet.Network{home}}, "Connected|Last handshake 3 s ago"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: tunnel.Status{Up: true}}, settings.Settings{Hosts: []netip.Addr{encre}, Homes: []homenet.Network{home}}, "Connecting…|"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: tunnel.Status{Up: true, Tx: 900}}, settings.Settings{Hosts: []netip.Addr{encre}}, "No answer from home|"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: tunnel.Status{Up: true, ResolveErr: "can't look up home.example.org"}}, settings.Settings{Hosts: []netip.Addr{encre}}, "Can't find your home server|can't look up home.example.org"},
+		{app.View{Mode: app.Home, Config: cfg(t)}, settings.Settings{Hosts: []netip.Addr{encre}, Homes: []homenet.Network{home}}, "At home|"},
+		{app.View{Mode: app.Off, Config: cfg(t)}, settings.Settings{}, "Off|"},
+		{app.View{Mode: app.Away, Config: cfg(t), Where: store.Card}, settings.Settings{Hosts: []netip.Addr{encre}}, "Warning: config kept on the SD card|"},
+		{app.View{Mode: app.Away, Config: cfg(t), Problems: []string{"listen 192.168.1.200:80: in use"}}, settings.Settings{Hosts: []netip.Addr{encre}}, "Problem|listen 192.168.1.200:80: in use"},
+	} {
+		r := newRig(t, tc.v, allCaps, tc.s)
+		if got := lines(r.h("menu", nil)); !strings.Contains(got, tc.want) {
+			t.Errorf("want %q in\n%s", tc.want, got)
+		}
+	}
+}
+
+// Check Connection opens a list: how they were tried, then every address and port, answers first.
+func TestCheckPage(t *testing.T) {
+	r := newRig(t, app.View{Mode: app.Away, Config: cfg(t)}, allCaps, settings.Settings{})
+	ap := netip.MustParseAddrPort
+	r.app.probes = []app.Probe{{AddrPort: ap("192.168.1.200:80"), OK: true}, {AddrPort: ap("192.168.1.200:443")},
+		{AddrPort: ap("192.168.1.200:1704"), OK: true}, {AddrPort: ap("192.168.1.200:8687"), OK: true}}
+	r.app.checkMsg = "Through the tunnel"
+	got := lines(r.h("check", nil))
+	want := "Through the tunnel|3 of 4 answer\n192.168.1.200:80|Answers\n192.168.1.200:1704|Answers\n" +
+		"192.168.1.200:8687|Answers\n192.168.1.200:443|No answer"
+	if got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	r.app.probes, r.app.checkMsg = nil, "Set up the tunnel first"
+	if got := lines(r.h("check", nil)); got != "Set up the tunnel first|" {
+		t.Fatalf("%s", got)
+	}
+}
+
+func TestHostsPage(t *testing.T) {
+	c, err := conf.Parse(strings.Replace(cfgText, "AllowedIPs = 0.0.0.0/0", "AllowedIPs = 10.8.0.1/32, 192.168.1.0/24", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := netip.MustParseAddr("192.168.1.1")
+	v := app.View{Mode: app.Away, Config: c, Claimed: []netip.Addr{netip.MustParseAddr("10.8.0.1"), encre},
+		Skipped: []app.Skip{{Addr: gw, Why: "This Wi-Fi's router has the same address"}}}
+	r := newRig(t, v, allCaps, settings.Settings{Hosts: []netip.Addr{encre, gw}, Ports: []uint16{8687}})
+	p := r.h("hosts", nil)
+	want := "10.8.0.1|Through the tunnel here · from your tunnel config\n" +
+		"192.168.1.200|Through the tunnel here\n" +
+		"192.168.1.1|This Wi-Fi's router has the same address\n" +
+		"Add Address:|As your apps use it at home, such as 192.168.1.50\n" +
+		"Ports Carried|80, 443, 4533, 8096, 8687, 8920, 32400\n" +
+		"To remove an address|Hold Play/Pause on it"
+	if got := lines(p); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	if own := p.Rows[0]; own.Kind != "info" || own.Position != "" {
+		t.Fatalf("the config's own can be removed: %+v", own)
+	}
+	if added := p.Rows[1]; added.Kind != "info" || added.Position != "hostopts" || added.Context != "192.168.1.200" {
+		t.Fatalf("added %+v: Centre must not delete, Play/Pause held must offer Remove", added)
+	}
+	if m := r.h("menu", nil); row(t, m, "Home Servers").Subtitle != "10.8.0.1 and 2 more · 1 not through the tunnel here" {
+		t.Fatalf("%q", row(t, m, "Home Servers").Subtitle)
+	}
+}
+
+// Play/Pause held on a server offers Q2 Pod's hold menu, whose Remove removes it at once; firmware
+// without the menu takes a second hold instead.
+func TestHoldToRemove(t *testing.T) {
+	r := newRig(t, app.View{Mode: app.Away, Config: cfg(t)}, allCaps, settings.Settings{Hosts: []netip.Addr{encre}, Homes: []homenet.Network{home, cafe}})
+	m := r.h("hostopts", []string{"192.168.1.200"})
+	if m.Message != "options" || len(m.Rows) != 1 || m.Rows[0] != (q2spot.Row{Kind: "action", URI: "rmhost", Title: "Remove", Context: "192.168.1.200"}) {
+		t.Fatalf("%+v", m)
+	}
+	if len(r.app.removed) != 0 {
+		t.Fatal("removed before Remove was picked")
+	}
+	if got := r.h("rmhost", []string{"192.168.1.200"}); got.Message != "Removed 192.168.1.200" || len(r.app.removed) != 1 {
+		t.Fatalf("%+v", got)
+	}
+	if m := r.h("homeopts", []string{"1"}); m.Message != "options" || m.Rows[0].URI != "rmhome" || m.Rows[0].Title != "Forget" || m.Rows[0].Context != "1" {
+		t.Fatalf("%+v", m)
+	}
+	r.h("rmhome", []string{"1"})
+	if !reflect.DeepEqual(r.app.forgot, []int{1}) {
+		t.Fatalf("forgot %v", r.app.forgot)
+	}
+
+	old := newRig(t, app.View{Mode: app.Away, Config: cfg(t)}, "switch", settings.Settings{Hosts: []netip.Addr{encre}})
+	if m := old.h("hostopts", []string{"192.168.1.200"}); m.Message != "Hold again to remove 192.168.1.200" || len(old.app.removed) != 0 {
+		t.Fatalf("%+v", m)
+	}
+	*old.now = old.now.Add(11 * time.Second)
+	if old.h("hostopts", []string{"192.168.1.200"}); len(old.app.removed) != 0 {
+		t.Fatal("a hold 11 s later removed it")
+	}
+	if m := old.h("hostopts", []string{"192.168.1.200"}); m.Message != "Removed 192.168.1.200" || len(old.app.removed) != 1 {
+		t.Fatalf("%+v", m)
+	}
+}
+
+func TestHomesPage(t *testing.T) {
+	r := newRig(t, app.View{Here: homenet.Here{Network: cafe}}, allCaps, settings.Settings{Homes: []homenet.Network{home}})
+	p := r.h("homes", nil)
+	want := "This Wi-Fi|Cafe\nThis Is My Home Wi-Fi|Press it only at home\nHome|Router aa:bb:cc:dd:ee:ff\nTo forget one|Hold Play/Pause on it"
+	if got := lines(p); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	if h := p.Rows[2]; h.Kind != "info" || h.Position != "homeopts" || h.Context != "0" {
+		t.Fatalf("%+v", h)
+	}
+	r = newRig(t, app.View{Here: homenet.Here{Network: home}}, allCaps, settings.Settings{Homes: []homenet.Network{cafe, home}})
+	got := lines(r.h("homes", nil))
+	if !strings.Contains(got, "This is a home Wi-Fi|") || !strings.Contains(got, "Home|Router aa:bb:cc:dd:ee:ff · on it now") {
+		t.Fatalf("%s", got)
+	}
+	if sub := row(t, r.h("menu", nil), "Home Wi-Fi").Subtitle; sub != "Home · on it now" {
+		t.Fatalf("%q", sub)
+	}
+}
+
+func TestSetupListsCardConfs(t *testing.T) {
+	r := newRig(t, app.View{Mode: app.NotSetUp}, allCaps, settings.Settings{})
+	if got := lines(r.h("setup", nil)); !strings.HasPrefix(got, "No .conf file on the card|") {
+		t.Fatalf("%s", got)
+	}
+	os.WriteFile(filepath.Join(filepath.Dir(r.dir), "Q2.conf"), []byte(cfgText), 0o644)
+	s := r.h("setup", nil)
+	if len(s.Rows) != 1 || s.Rows[0].URI != "import" || s.Rows[0].Context != "Q2.conf" {
+		t.Fatalf("%+v", s.Rows)
+	}
+	if got := r.h("import", []string{"Q2.conf"}); got.Message != "Set up: Q2.conf deleted from the card" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestPacketSize(t *testing.T) {
+	r := newRig(t, app.View{Config: cfg(t), MTU: 1280}, allCaps, settings.Settings{})
+	p := r.h("mtu", nil)
+	if p.Rows[0].Title != "✓ Automatic" || p.Rows[0].Subtitle != "1280: fits mobile data and phone hotspots" || p.Rows[0].Context != "0" {
+		t.Fatalf("%+v", p.Rows[0])
+	}
+	if got := r.h("setmtu", []string{"1200"}); got.Message != "Packet size: 1200" || r.app.mtu == nil || *r.app.mtu != 1200 {
+		t.Fatalf("%+v", got)
+	}
+	settings.Save(r.dir, settings.Settings{MTU: 1200})
+	if sub := row(t, r.h("menu", nil), "Packet Size").Subtitle; sub != "1200" {
+		t.Fatalf("%q", sub)
+	}
+	if p := r.h("mtu", nil); p.Rows[0].Title != "Automatic" || p.Rows[4].Title != "✓ 1200" {
+		t.Fatalf("%s", lines(p))
+	}
+}
+
+func TestConfigPage(t *testing.T) {
+	r := newRig(t, app.View{Config: cfg(t), Where: store.Internal}, allCaps, settings.Settings{})
+	p := r.h("config", nil)
+	got := lines(p)
+	for _, want := range []string{"Home Server|home.example.org:51820", "This Q2 in the Tunnel|10.8.0.9/24",
+		"Carried|0.0.0.0/0", "Preshared Key|No: your server can add one for each client", "Kept In|The Q2's internal storage", "Keepalive every 25 s|", "Replace Config|", "Forget Config|Press twice"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("want %q in\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "yAnz5") {
+		t.Fatal("the private key is on the page")
+	}
+	if r.h("forget", nil); r.app.config {
+		t.Fatal("forgot at the first press")
+	}
+	if r.h("forget", nil); !r.app.config {
+		t.Fatal("never forgot")
+	}
+	if got := r.h("autostart", nil); got.Message != "Starts when you open it" || settings.AutoStart(r.dir) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestUnknownOp(t *testing.T) {
+	r := newRig(t, app.View{}, allCaps, settings.Settings{})
+	if got := r.h("nonsense", nil); got.Status != "unsupported" {
+		t.Fatalf("%+v", got)
+	}
+}
