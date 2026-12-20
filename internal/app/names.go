@@ -341,10 +341,17 @@ func probe(cands []candidate, dial dnsfwd.Dialer) (candidate, bool) {
 // again, at most every lookAgain, and the page says so.
 func (a *App) heard(server netip.AddrPort, ok bool) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	changed := a.health != health{server, ok}
 	a.health = health{server, ok}
 	if !ok && server == a.kept.Server && a.now().Sub(a.find.againAt) >= lookAgain {
 		a.find.again, a.find.againAt = true, a.now()
+	}
+	a.mu.Unlock()
+	switch {
+	case changed && ok:
+		a.logf("home DNS server %v answers", server)
+	case changed:
+		a.logf("home DNS server %v didn't answer", server)
 	}
 }
 

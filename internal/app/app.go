@@ -146,6 +146,9 @@ type App struct {
 
 	failing map[string]bool // the problems of the last reconcile, logged when they first came
 
+	noted   string    // the state last logged (noteState)
+	notedAt time.Time // when
+
 	// what the tunnel was last given (Reconcile's alone): a new config, packet size or keepalive starts it
 	// again
 	applied     *conf.Config
@@ -342,6 +345,9 @@ func (a *App) reconcile(here homenet.Here, quick bool) {
 
 	st := a.Tun.Status()
 	a.writeState(mode, st, s)
+	if !quick {
+		a.noteState(mode, st, names)
+	}
 
 	problems := slices.Sorted(maps.Keys(failing))
 	for _, p := range problems {
@@ -362,6 +368,56 @@ func (a *App) reconcile(here homenet.Here, quick bool) {
 		MTU: mtu, Claimed: take, Skipped: skip, Known: known, Names: names, Problems: problems}
 	a.mu.Unlock()
 }
+
+// noteState logs what the app is doing when it changes, and every noteEvery while the tunnel is up
+// without a handshake, with what went through it: a log to read when something doesn't work away from
+// home (the card keeps the last one, cmd/q2-tunnel). Never a key.
+func (a *App) noteState(mode Mode, st tunnel.Status, n Names) {
+	where := map[Mode]string{NotSetUp: "not set up", Off: "off", Home: "at home", Away: "away"}[mode]
+	tun := "down"
+	now := a.now()
+	switch {
+	case st.Up && st.Fresh(now):
+		tun = "connected"
+	case st.Up && st.LastHandshake.IsZero():
+		tun = "up, no handshake yet"
+	case st.Up:
+		tun = "up, no handshake since " + st.LastHandshake.Format("15:04:05")
+	}
+	names := map[NamesState]string{NamesOff: "off", NamesNotSetUp: "not set up", NamesFailed: "failed",
+		NamesLooking: "looking for the home DNS server", NamesNone: "no home DNS server found", NamesPaused: "paused",
+		NamesWifi: "through the Wi-Fi's DNS", NamesOn: "on"}[n.State]
+	if n.DNS.IsValid() && (n.State == NamesOn || n.State == NamesPaused) {
+		names += " via " + n.DNS.String() + " (" + n.How + ")"
+	}
+	if n.Problem != "" {
+		names += ": " + n.Problem
+	}
+	state := where + " · tunnel " + tun + " · home names " + names
+	a.mu.Lock()
+	changed := state != a.noted
+	stuck := st.Up && !st.Fresh(now) && now.Sub(a.notedAt) >= noteEvery
+	if changed || stuck {
+		a.noted, a.notedAt = state, now
+	}
+	a.mu.Unlock()
+	if !changed && !stuck {
+		return
+	}
+	if st.Up {
+		state += fmt.Sprintf(" · sent %d B, received %d B", st.Tx, st.Rx)
+		if st.Endpoint != "" {
+			state += ", server " + st.Endpoint
+		}
+		if st.ResolveErr != "" {
+			state += ", " + st.ResolveErr
+		}
+	}
+	a.logf("%s", state)
+}
+
+// noteEvery is how often noteState logs a tunnel that is up without a handshake.
+const noteEvery = 2 * time.Minute
 
 // noteHome fills in what the saved home the Q2 is on lacks: its security, when it was saved before that
 // was read (an earlier version), so a copy of the Wi-Fi without its password no longer passes for it; and

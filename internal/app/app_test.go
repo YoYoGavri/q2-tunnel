@@ -735,6 +735,41 @@ func TestLookBeforeHandshake(t *testing.T) {
 	}
 }
 
+// The log says what the app is doing when it changes, with what went through the tunnel while it waits
+// for a handshake, and when the home DNS server stops answering.
+func TestNoteState(t *testing.T) {
+	r := newRig(t, true)
+	var mu sync.Mutex
+	var lines []string
+	r.Logf = func(f string, args ...any) { mu.Lock(); lines = append(lines, fmt.Sprintf(f, args...)); mu.Unlock() }
+	now := time.Now()
+	r.Now = func() time.Time { return now }
+	r.noted = "" // what setting the rig up logged
+	r.tun.st = tunnel.Status{Tx: 148, Endpoint: "203.0.113.9:51820"}
+	r.Reconcile()
+	r.Reconcile() // the same: not again
+	now = now.Add(noteEvery)
+	r.tun.st.Tx = 444
+	r.Reconcile() // still no handshake, 2 minutes on: again
+	r.tun.mu.Lock()
+	r.tun.st.LastHandshake, r.tun.st.Rx = now, 92
+	r.tun.mu.Unlock()
+	r.Reconcile()
+	r.heard(netip.MustParseAddrPort("192.168.1.20:53"), false)
+	r.heard(netip.MustParseAddrPort("192.168.1.20:53"), false)
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{
+		"away · tunnel up, no handshake yet · home names off · sent 148 B, received 0 B, server 203.0.113.9:51820",
+		"away · tunnel up, no handshake yet · home names off · sent 444 B, received 0 B, server 203.0.113.9:51820",
+		"away · tunnel connected · home names off · sent 444 B, received 92 B, server 203.0.113.9:51820",
+		"home DNS server 192.168.1.20:53 didn't answer",
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("%q", lines)
+	}
+}
+
 // A name the home DNS server placed at home has its addresses carried away from home (the tunnel
 // willing), at once; it's kept on the card for the next start, until placed elsewhere, forgotten, or
 // unasked for 30 days.

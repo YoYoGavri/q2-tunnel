@@ -99,7 +99,10 @@ Home Tunnel runs as **root** (`root=1`), because it changes the Q2's network set
   Wi-Fi's own name servers unchanged. What it found, the server and the names it placed at home with their
   addresses, is kept in `.tunnel/userdata/homenames.json` so the next start knows at once.
 - Its page answers only Q2 Pod's player (root): other card apps can't turn the tunnel off or change what
-  it carries. Its log, in `/tmp`, is root's alone.
+  it carries. Its log, in `/tmp`, is root's alone. When it stops (Q2 Pod stops it before the card goes to
+  a computer over USB), it copies the log's last 64 KiB to `.tunnel/userdata/last-run.log`, so a problem
+  away from home can be read there: it names your tunnel server's address and your home servers', and
+  never holds a key.
 
 What the tunnel protects:
 

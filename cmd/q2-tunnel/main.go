@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -76,6 +77,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		<-ctx.Done() // at the TERM itself: the launcher KILLs the app 2 s on
 		startRemoveWatch(*dir, *keys, logf)
 	}()
+	defer func() { // after "stopped": the card keeps this run's log
+		if err := keepLog(*logPath, *dir); err != nil {
+			fmt.Fprintln(stderr, "keeping the log:", err)
+		}
+	}()
 	if err := a.Run(ctx); err != nil {
 		logf("%v", err)
 		fmt.Fprintln(stderr, err)
@@ -135,6 +141,45 @@ func cappedLog(path string, max int64) func(string, ...any) {
 		fmt.Fprintf(f, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
 		f.Close()
 	}
+}
+
+// keptLog is the log the card keeps, under the app's folder, and how much of it.
+const (
+	keptLog  = "userdata/last-run.log"
+	keptSize = 64 << 10
+)
+
+// keepLog copies the log's last keptSize bytes to the card as the app stops, whole lines, so what
+// happened away from home can be read on a computer: /tmp is gone at power-off, and Q2 Pod stops the app
+// before it hands the card to USB storage. It writes only into the app's folder as it is (q2app there):
+// an app being removed leaves nothing behind. The log never holds a key.
+func keepLog(logPath, dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, "q2app")); err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(logPath)
+	if err != nil {
+		return err
+	}
+	if len(b) < keptSize {
+		if old, err := os.ReadFile(logPath + ".1"); err == nil {
+			b = append(old, b...)
+		}
+	}
+	if len(b) > keptSize {
+		b = b[len(b)-keptSize:]
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			b = b[i+1:]
+		}
+	}
+	path := filepath.Join(dir, keptLog)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path+".tmp", b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
 }
 
 // defaultDir is the folder the binary is in: the card app's own folder.
