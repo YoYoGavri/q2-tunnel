@@ -82,6 +82,25 @@ func TestImportFallsBackToCard(t *testing.T) {
 	}
 }
 
+// Q2 Pod (2.0.6 on) moves the app's folder into .q2/apps whole: a config kept on the card goes with it
+// and loads from there.
+func TestACardConfigMovesWithTheFolder(t *testing.T) {
+	s, path := card(t, "wg0.conf", good)
+	blockInternal(t, s)
+	if _, w, err := s.ImportOnCard(path); err != nil || w != Card {
+		t.Fatalf("%v %v", w, err)
+	}
+	moved := filepath.Join(filepath.Dir(s.Card), ".q2", "apps", "tunnel")
+	os.MkdirAll(filepath.Dir(moved), 0o755)
+	if err := os.Rename(s.Card, moved); err != nil {
+		t.Fatal(err)
+	}
+	s.Card = moved
+	if c, w, err := s.Load(); err != nil || w != Card || c == nil {
+		t.Fatalf("after the move: %v %v", w, err)
+	}
+}
+
 // ENOTDIR, Linux's error for a file where a folder on the path should be, means "not there"; any other
 // read error is reported.
 func TestLoadReadErrors(t *testing.T) {

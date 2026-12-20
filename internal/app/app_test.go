@@ -362,6 +362,42 @@ func TestImportAndForget(t *testing.T) {
 	}
 }
 
+func TestCardRoot(t *testing.T) {
+	card := filepath.Join(string(filepath.Separator)+"mnt", "mmc")
+	for dir, want := range map[string]string{
+		filepath.Join(card, ".tunnel"):               card,
+		filepath.Join(card, ".q2", "apps", "tunnel"): card,
+		filepath.Join(card, "apps", "tunnel"):        filepath.Join(card, "apps"),
+		filepath.Join(card, "q2", "apps", "tunnel"):  filepath.Join(card, "q2", "apps"),
+	} {
+		if got := CardRoot(dir); got != want {
+			t.Errorf("CardRoot(%s) = %s, want %s", dir, got, want)
+		}
+	}
+}
+
+// Q2 Pod (2.0.6 on) can move the app's folder into .q2/apps: Set Up still takes the .conf file from the
+// card's top folder.
+func TestImportFromAMovedFolder(t *testing.T) {
+	r := newRig(t, false)
+	moved := filepath.Join(r.root, ".q2", "apps", "tunnel")
+	os.MkdirAll(filepath.Dir(moved), 0o755)
+	if err := os.Rename(r.Dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	r.Dir, r.Store.Card = moved, moved
+	os.WriteFile(filepath.Join(r.root, "peer1.conf"), []byte(cfgText), 0o644)
+	if _, err := r.Import("peer1.conf"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(r.root, "peer1.conf")); err == nil {
+		t.Fatal("the card's copy outlived the import")
+	}
+	if v := r.View(); v.Config == nil || v.Where != store.Internal || r.tun.cfg == nil {
+		t.Fatalf("view %+v", v)
+	}
+}
+
 // slowVault is Q2 Vault for the app's tests: away until it's back, then holding what was put.
 type slowVault struct {
 	mu     sync.Mutex

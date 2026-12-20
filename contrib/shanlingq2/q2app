@@ -2,3 +2,4 @@ name=Home Tunnel
 row=network
 wifi=1
 root=1
+relocatable=1

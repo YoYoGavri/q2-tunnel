@@ -336,6 +336,25 @@ func TestSetupListsCardConfs(t *testing.T) {
 	}
 }
 
+// Q2 Pod (2.0.6 on) can move the app's folder into .q2/apps: Set Up still lists the card's top folder,
+// and About names the folder the licences are in.
+func TestAMovedFolder(t *testing.T) {
+	for _, rel := range []string{".tunnel", ".q2/apps/tunnel"} {
+		root := t.TempDir()
+		dir := filepath.Join(root, filepath.FromSlash(rel))
+		os.MkdirAll(dir, 0o755)
+		os.WriteFile(filepath.Join(root, "Q2.conf"), []byte(cfgText), 0o644)
+		h := Handler(Deps{App: &fakeApp{view: app.View{Mode: app.NotSetUp}}, Dir: dir, Stop: func() {},
+			Caps: func() string { return allCaps }, Now: time.Now, Version: "q2-v0.1"})
+		if s := h("setup", nil); len(s.Rows) != 1 || s.Rows[0].URI != "import" || s.Rows[0].Context != "Q2.conf" {
+			t.Errorf("%s: set up %+v", rel, s.Rows)
+		}
+		if got := lines(h("about", nil)); !strings.Contains(got, "Licences|"+rel+"/LICENSES.txt") {
+			t.Errorf("%s: about %s", rel, got)
+		}
+	}
+}
+
 // Neither internal storage nor Vault taking the config, Set Up says why and asks: only a second press
 // within 10 s keeps it on the card unencrypted.
 func TestSetupAsksBeforePlainText(t *testing.T) {

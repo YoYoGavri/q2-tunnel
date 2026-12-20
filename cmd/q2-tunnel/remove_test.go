@@ -88,6 +88,68 @@ func TestACardTakenOutKeepsTheConfig(t *testing.T) {
 	}
 }
 
+// moveApp moves the app's folder between .tunnel and .q2/apps/tunnel on its card, as Q2 Pod (2.0.6 on)
+// does, and returns where it is now.
+func moveApp(t *testing.T, dir string) string {
+	t.Helper()
+	card := filepath.Dir(dir)
+	to := filepath.Join(card, ".q2", "apps", "tunnel")
+	if filepath.Base(dir) == "tunnel" {
+		card = filepath.Dir(filepath.Dir(card))
+		to = filepath.Join(card, ".tunnel")
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, to); err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
+
+// An update that moves the folder, into .q2/apps or back, is no Remove: the config stays.
+func TestAMoveKeepsTheConfig(t *testing.T) {
+	needSh(t)
+	dir, keys, mounts := removeFixture(t, true)
+	for range 2 {
+		cmd := watchRemove(dir, keys, mounts, 8, "0.05")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(150 * time.Millisecond)
+		dir = moveApp(t, dir)
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if !exists(filepath.Join(keys, "tunnel.conf")) {
+			t.Fatalf("config deleted as the folder moved to %s", dir)
+		}
+	}
+}
+
+// Remove takes the config with a moved folder too, also when the folder moved during the watch.
+func TestRemovingAMovedAppTakesTheConfig(t *testing.T) {
+	needSh(t)
+	dir, keys, mounts := removeFixture(t, true)
+	dir = moveApp(t, dir)
+	cmd := watchRemove(dir, keys, mounts, 40, "0.05")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	dir = moveApp(t, dir)
+	time.Sleep(150 * time.Millisecond)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if exists(keys) {
+		t.Fatal("config left behind after removing a moved app")
+	}
+}
+
 func TestNoWatchOnAShallowPath(t *testing.T) {
 	for _, keys := range []string{"", "/", "/mnt", "/mnt/data", "relative/apps/tunnel"} {
 		if watchRemove("/mnt/mmc/.tunnel", keys, "/proc/mounts", 1, "1") != nil {

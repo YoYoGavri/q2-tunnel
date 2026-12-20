@@ -46,7 +46,8 @@ carries its connections home. On your home Wi-Fi it stands aside and the app con
 3. Unzip a release's `q2-tunnel-vX.Y-SHA.zip` at the card's root, or install it from **System settings →
    App Store** where it's listed. Then open **System settings → Network → Home Tunnel → Set Up** and pick
    the file. Home Tunnel keeps it in the Q2's internal storage and deletes
-   it from the card.
+   it from the card. Q2 Pod 2.0.6 and later moves the app's folder from `.tunnel/` to `.q2/apps/tunnel/`,
+   with your settings in it; where this page says `.tunnel/`, read whichever of the two it's in.
 4. Open **Home Servers** and add your servers' addresses as your apps use them at home, such as
    `192.168.1.50`. Addresses that the config's `AllowedIPs` lists one by one are there already.
 5. At home, open **Home Wi-Fi** and press **This Is My Home Wi-Fi**. Do it for each Wi-Fi at home, up
@@ -98,7 +99,8 @@ Home Tunnel runs as **root** (`root=1`), because it changes the Q2's network set
   `/tmp/q2-tunnel.arp` and puts them back afterwards.
 - It keeps the config, with its private key, in `/mnt/data/apps/tunnel`, which only root can read. If
   internal storage can't take it, [Q2 Vault](https://github.com/js-surya/q2-vault) seals it on the card,
-  if you have Vault: Home Tunnel reads it back and compares it before anything else goes. Otherwise Set
+  if you have Vault (q2-v0.5 or later once the folder is in `.q2/apps/`): Home Tunnel reads it back and
+  compares it before anything else goes. Otherwise Set
   Up says why and asks first: only a second press keeps it unencrypted in `.tunnel/userdata` on the card,
   and the page then warns that anyone with the card can use your tunnel. A config an earlier version kept
   on the card moves to internal storage, or into Vault, as soon as one of them takes it. The `.conf` file

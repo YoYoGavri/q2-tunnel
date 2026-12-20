@@ -155,7 +155,7 @@ func Handler(d Deps) q2spot.Handler {
 			defer cancel()
 			return checkPage(d.App.Check(ctx))
 		case "setup":
-			return setup(filepath.Dir(d.Dir))
+			return setup(app.CardRoot(d.Dir))
 		case "import":
 			msg, err := d.App.Import(arg(0))
 			var plain *store.PlainText
@@ -313,7 +313,7 @@ func Handler(d Deps) q2spot.Handler {
 			}
 			return say(msg)
 		case "about":
-			return about(d.Version)
+			return about(d.Version, d.Dir)
 		case "stop":
 			go func() { time.Sleep(20 * time.Millisecond); d.Stop() }() // after the reply
 			return ok()
@@ -866,11 +866,16 @@ func keepalive(c *conf.Config) int {
 	return n
 }
 
-// about is the app's version and credits; the full notices are in LICENSES.txt beside it.
-func about(version string) q2spot.Reply {
+// about is the app's version and credits; the full notices are in LICENSES.txt beside it, in the app's
+// folder dir, named from the card's top folder.
+func about(version, dir string) q2spot.Reply {
+	where := ".tunnel"
+	if rel, err := filepath.Rel(app.CardRoot(dir), dir); err == nil {
+		where = filepath.ToSlash(rel)
+	}
 	return ok(
 		info("Version", version),
 		info("Thanks — js-surya", "Its plumbing, from q2-tailscale"),
 		info("Thanks — DiamondBond", "& the Q2 Pod community"),
-		info("Licences", ".tunnel/LICENSES.txt"))
+		info("Licences", where+"/LICENSES.txt"))
 }

@@ -35,7 +35,7 @@ import (
 	"q2-tunnel/internal/tunnel"
 )
 
-const version = "q2-v0.5"
+const version = "q2-v0.6"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -44,7 +44,7 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("q2-tunnel", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dir := fs.String("dir", defaultDir(), "the app's card folder (.tunnel)")
+	dir := fs.String("dir", defaultDir(), "the app's card folder (.tunnel, or .q2/apps/tunnel)")
 	socket := fs.String("socket", "/tmp/q2-tunnel.browse.sock", "the page's Q2SPOT/1 socket")
 	statePath := fs.String("state", "/tmp/q2-tunnel.state", "Q2 Pod's status file for the app")
 	keys := fs.String("keys", "/mnt/data/apps/tunnel", "the Q2's internal storage for the tunnel config")

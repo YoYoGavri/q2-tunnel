@@ -1,4 +1,4 @@
-// Package settings reads and writes the user's choices in the app's card folder (.tunnel/userdata, which
+// Package settings reads and writes the user's choices in the app's card folder (its userdata, which
 // an update never replaces), and the wifi=1 line of its q2app that starts it with Wi-Fi. Files are written
 // whole, to a .tmp beside them and renamed, so a card pulled mid-write keeps the old one.
 package settings

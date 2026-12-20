@@ -112,7 +112,7 @@ type App struct {
 	Here       func() homenet.Here
 	Quick      func() homenet.Here // the network's addresses alone, read at once (homenet.Quick); nil: none
 	Store      store.Store
-	Dir        string        // the app's card folder (.tunnel)
+	Dir        string        // the app's card folder (.tunnel, or .q2/apps/tunnel: CardRoot)
 	StatePath  string        // Q2 Pod's status file (/tmp/q2-tunnel.state)
 	ResolvPath string        // /etc/resolv.conf; "": home names off
 	DNSAddr    string        // where the name server listens (127.0.0.1:53); "": home names off
@@ -669,6 +669,16 @@ func (a *App) settle() {
 // settleEvery is how often settle asks Vault again.
 const settleEvery = time.Minute
 
+// CardRoot is the card's top folder for the app's folder dir. That is the folder above it, .tunnel's, or
+// the one above .q2/apps once Q2 Pod (2.0.6 on) has moved the app there, as q2app's relocatable=1 lets it.
+func CardRoot(dir string) string {
+	up := filepath.Dir(dir)
+	if filepath.Base(up) == "apps" && filepath.Base(filepath.Dir(up)) == ".q2" {
+		return filepath.Dir(filepath.Dir(up))
+	}
+	return up
+}
+
 // Import takes the card's .conf file name (in the card's top folder) as the tunnel's config: kept in
 // internal storage, else sealed in Vault. Neither taking it, the error is a *store.PlainText, and
 // ImportOnCard keeps it on the card in plain text if the user agrees.
@@ -685,7 +695,7 @@ func (a *App) importWith(name string, keep func(string) (*conf.Config, store.Whe
 	if name == "" || filepath.Base(name) != name || strings.HasPrefix(name, ".") {
 		return "", errors.New("no such file")
 	}
-	c, w, err := keep(filepath.Join(filepath.Dir(a.Dir), name))
+	c, w, err := keep(filepath.Join(CardRoot(a.Dir), name))
 	if c == nil {
 		return "", err
 	}
