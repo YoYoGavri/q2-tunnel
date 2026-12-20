@@ -73,6 +73,9 @@ Then, on another Wi-Fi, **Check Connection** should say it reached your server t
   (`192.168.1.1`, say), that one can't go through the tunnel there, and the page says so.
 - **Jellyfin over plain HTTP** won't sign in away from home, tunnel or not: the Jellyfin app only uses a
   plain-HTTP server on the Wi-Fi it was set up on. Give Jellyfin an HTTPS address.
+- **The first connection on a Wi-Fi just joined** can take half a minute while the network settles (a
+  phone's hotspot, say). An app's connection waits up to 30 seconds for it; the status row says
+  **Connected** once it's through.
 - **Networks that block UDP** (some hotels, offices and countries) block the tunnel too. A phone's
   hotspot works where they don't.
 - **Bandwidth.** Lossless streams need your home's upload and the Wi-Fi you're on to keep up: CD quality
@@ -117,9 +120,9 @@ What the tunnel protects:
   them blocked; stopped away from home with **Start with Wi-Fi** on, they stay blocked until it starts
   again.
 - **Your home names stay private.** Once your home DNS server has placed a name at home, that name is
-  asked of it alone. Away from home, while it can't be reached (Home Tunnel off, or the tunnel down), the
-  Q2 is told the name doesn't exist, so a café's DNS neither sees it nor gets to send an app, and its
-  login, somewhere else.
+  asked of it alone. While it can't be reached (the tunnel still connecting, or Home Tunnel off), the Q2
+  gets the address it gave last, which goes only through the tunnel, so a café's DNS neither sees the
+  name nor gets to send an app, and its login, somewhere else.
 - **Only your own Wi-Fi counts as home.** Home is the Wi-Fi's name, its router and its security; the Q2
   joins a network of that name only with its password, so a copy of it needs the password too. An open
   Wi-Fi, which anyone can copy, can't be saved as home.

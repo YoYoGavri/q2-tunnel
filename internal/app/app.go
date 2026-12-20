@@ -148,6 +148,7 @@ type App struct {
 
 	noted   string    // the state last logged (noteState)
 	notedAt time.Time // when
+	network string    // the network's gateway and the Q2's addresses on it, at the last reconcile
 
 	// what the tunnel was last given (Reconcile's alone): a new config, packet size or keepalive starts it
 	// again
@@ -313,12 +314,17 @@ func (a *App) reconcile(here homenet.Here, quick bool) {
 			}
 			a.applied, a.appliedMTU, a.appliedKeep = c, s.MTU, s.Keepalive
 		}
-		wasUp := a.Tun.Status().Up
+		was := a.Tun.Status()
 		if err := a.Tun.SetUp(ctx, mode == Away); err != nil {
 			failing["tunnel: "+err.Error()] = true
 		}
-		if mode == Away && !wasUp && len(take) > 0 {
-			go a.poke(take[0], s.AllPorts()[0]) // a handshake now, so the page and the icon show it
+		// A handshake now, so the page and the icon show it: as the tunnel comes up, and again when the
+		// network changes before one has come back (a new Wi-Fi still settling drops the first).
+		network := fmt.Sprint(here.GatewayIP, here.Own)
+		moved := network != a.network && was.Up && !was.Fresh(a.now())
+		a.network = network
+		if mode == Away && (!was.Up || moved) && len(take) > 0 {
+			go a.poke(take[0], s.AllPorts()[0])
 		}
 
 		// after the tunnel, which a look for the home DNS server goes through
@@ -346,7 +352,7 @@ func (a *App) reconcile(here homenet.Here, quick bool) {
 	st := a.Tun.Status()
 	a.writeState(mode, st, s)
 	if !quick {
-		a.noteState(mode, st, names)
+		a.noteState(mode, here, st, names)
 	}
 
 	problems := slices.Sorted(maps.Keys(failing))
@@ -372,8 +378,15 @@ func (a *App) reconcile(here homenet.Here, quick bool) {
 // noteState logs what the app is doing when it changes, and every noteEvery while the tunnel is up
 // without a handshake, with what went through it: a log to read when something doesn't work away from
 // home (the card keeps the last one, cmd/q2-tunnel). Never a key.
-func (a *App) noteState(mode Mode, st tunnel.Status, n Names) {
+func (a *App) noteState(mode Mode, here homenet.Here, st tunnel.Status, n Names) {
 	where := map[Mode]string{NotSetUp: "not set up", Off: "off", Home: "at home", Away: "away"}[mode]
+	if len(here.Own) > 0 || here.GatewayIP.IsValid() {
+		own := make([]string, len(here.Own))
+		for i, x := range here.Own {
+			own[i] = x.String()
+		}
+		where += " (Q2 " + strings.Join(own, ", ") + ", router " + here.GatewayIP.String() + ")"
+	}
 	tun := "down"
 	now := a.now()
 	switch {
@@ -528,7 +541,7 @@ func (a *App) Run(ctx context.Context) error {
 	go a.Tun.Maintain(ctx)
 	a.loadKept()
 	if a.DNSAddr != "" && a.ResolvPath != "" {
-		srv := &dnsfwd.Server{Home: a.homeNames, Upstream: a.wifiDNS, Known: a.knownHome, Learn: a.Learn,
+		srv := &dnsfwd.Server{Home: a.homeNames, Upstream: a.wifiDNS, Known: a.knownAt, Learn: a.Learn,
 			Unlearn: a.Unlearn, Health: a.heard}
 		err := srv.Start(ctx, a.DNSAddr)
 		a.mu.Lock()

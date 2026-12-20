@@ -206,7 +206,7 @@ func (a *App) namesNow(s settings.Settings, c *conf.Config, mode Mode, atHome bo
 		return n
 	}
 	dial := a.namesDialer(mode)
-	home = dnsfwd.Home{Dial: dial, Inside: inside(c), OnHome: atHome}
+	home = dnsfwd.Home{Dial: dial, Inside: inside(c)}
 	if s.HomeDNS.IsValid() {
 		n.DNS, n.How = s.HomeDNS, HowSet
 	} else {
@@ -353,6 +353,13 @@ func (a *App) heard(server netip.AddrPort, ok bool) {
 	case changed:
 		a.logf("home DNS server %v didn't answer", server)
 	}
+}
+
+// knownAt is where the home DNS server placed name last; nil when it didn't place it at home.
+func (a *App) knownAt(name string) []netip.Addr {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.kept.Names[name].Addrs)
 }
 
 // knownHome is whether the home DNS server placed name at home before.

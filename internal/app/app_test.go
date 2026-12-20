@@ -623,7 +623,7 @@ func TestFindsHomeDNS(t *testing.T) {
 	}
 	h := r.homeNames()
 	if h.Server != n.DNS || h.Dial == nil || !h.Inside(mustAddr("192.168.1.50")) || h.Inside(mustAddr("1.1.1.1")) ||
-		h.Inside(mustAddr("10.8.0.2")) || h.Inside(mustAddr("172.16.0.5")) || h.OnHome {
+		h.Inside(mustAddr("10.8.0.2")) || h.Inside(mustAddr("172.16.0.5")) {
 		t.Fatalf("%+v", h)
 	}
 	next := &App{Dir: r.Dir}
@@ -696,7 +696,7 @@ func TestNamesStates(t *testing.T) {
 	r.SetHomeDNS("192.168.1.1")
 	os.WriteFile(r.ResolvPath, []byte("nameserver 192.168.1.1 # wlan0\n"), 0o644)
 	r.Reconcile()
-	if n := r.View().Names; n.State != NamesWifi || n.Active || !r.homeNames().OnHome {
+	if n := r.View().Names; n.State != NamesWifi || n.Active {
 		t.Fatalf("at home: %+v", n)
 	}
 	r.heard(netip.MustParseAddrPort("192.168.1.1:53"), false)
@@ -760,13 +760,44 @@ func TestNoteState(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	want := []string{
-		"away · tunnel up, no handshake yet · home names off · sent 148 B, received 0 B, server 203.0.113.9:51820",
-		"away · tunnel up, no handshake yet · home names off · sent 444 B, received 0 B, server 203.0.113.9:51820",
-		"away · tunnel connected · home names off · sent 444 B, received 92 B, server 203.0.113.9:51820",
+		"away (Q2 192.168.1.77, router 192.168.1.1) · tunnel up, no handshake yet · home names off · sent 148 B, received 0 B, server 203.0.113.9:51820",
+		"away (Q2 192.168.1.77, router 192.168.1.1) · tunnel up, no handshake yet · home names off · sent 444 B, received 0 B, server 203.0.113.9:51820",
+		"away (Q2 192.168.1.77, router 192.168.1.1) · tunnel connected · home names off · sent 444 B, received 92 B, server 203.0.113.9:51820",
 		"home DNS server 192.168.1.20:53 didn't answer",
 	}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("%q", lines)
+	}
+}
+
+// Away, a handshake is asked for as the tunnel comes up, and again when the network changes before one
+// has come back (a Wi-Fi just joined, still settling); not once the tunnel is connected.
+func TestHandshakeAgainWhenNetworkSettles(t *testing.T) {
+	r := newRig(t, true)
+	pokes := func() int {
+		r.tun.mu.Lock()
+		defer r.tun.mu.Unlock()
+		n := 0
+		for _, d := range r.tun.dialed {
+			if d == "10.8.0.1:80" {
+				n++
+			}
+		}
+		return n
+	}
+	waitFor(t, "a handshake asked for as the tunnel came up", func() bool { return pokes() == 1 })
+	r.Reconcile()
+	r.here.Own = []netip.Addr{mustAddr("192.168.1.78")} // a new lease
+	r.Reconcile()
+	waitFor(t, "a handshake asked for again", func() bool { return pokes() == 2 })
+	r.tun.mu.Lock()
+	r.tun.st.LastHandshake = time.Now()
+	r.tun.mu.Unlock()
+	r.here.Own = []netip.Addr{mustAddr("192.168.1.79")}
+	r.Reconcile()
+	time.Sleep(50 * time.Millisecond)
+	if pokes() != 2 {
+		t.Fatalf("connected, yet asked again: %d", pokes())
 	}
 }
 

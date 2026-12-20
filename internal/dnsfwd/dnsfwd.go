@@ -8,10 +8,11 @@
 // app, so internet names keep the Wi-Fi's answers. No domain is set up: names only the home server knows
 // (its local records, a router's .lan names) and public names that point home work alike.
 //
-// A name placed at home before (Known) is never asked of the Wi-Fi's servers away from home: while the home
-// server can't be reached it gets NXDOMAIN, which ends the asking app's lookup, rather than an answer from a
-// café's DNS that could send the app, and its token, elsewhere. A home name's IPv6 question gets no
-// addresses: the tunnel carries IPv4, and an app trying an IPv6 address first would wait on it.
+// A name placed at home before (Known) is never asked of the Wi-Fi's servers: while the home server can't
+// answer (the tunnel still connecting on a new Wi-Fi, say) it gets the addresses the home server gave last,
+// so the asking app's connection waits on the tunnel rather than failing, and a café's DNS never gets to
+// send the app, and its token, elsewhere. A home name's IPv6 question gets no addresses: the tunnel
+// carries IPv4, and an app trying an IPv6 address first would wait on it.
 //
 // Adapted from q2-tailscale's internal/dnsd (MIT, third_party/q2-tailscale/LICENSE).
 package dnsfwd
@@ -39,7 +40,6 @@ type Home struct {
 	Server netip.AddrPort        // invalid: none known
 	Dial   Dialer                // nil: it can't be reached now
 	Inside func(netip.Addr) bool // whether an address is on the home network; nil: none is
-	OnHome bool                  // the Q2 is on a home Wi-Fi, whose own servers may be asked anything
 }
 
 func (h Home) reachable() bool { return h.Server.IsValid() && h.Dial != nil && h.Inside != nil }
@@ -48,7 +48,7 @@ func (h Home) reachable() bool { return h.Server.IsValid() && h.Dial != nil && h
 type Server struct {
 	Home     func() Home                           // read for each question
 	Upstream func() []netip.AddrPort               // the Wi-Fi's name servers, read for each question
-	Known    func(name string) bool                // whether the home server placed name at home before
+	Known    func(name string) []netip.Addr        // where the home server placed name last; nil: not at home
 	Learn    func(name string, addrs []netip.Addr) // it placed name at home, at addrs
 	Unlearn  func(name string)                     // it placed a known name elsewhere, or knows it no more
 	Health   func(server netip.AddrPort, ok bool)  // after each question asked of it: whether it answered
@@ -171,15 +171,13 @@ func (s *Server) answer(q []byte) []byte {
 	if s.Home != nil {
 		home = s.Home()
 	}
-	known := s.Known != nil && s.Known(name)
-	// what a known home name gets when the home server can't say: on a home Wi-Fi its own servers may
-	// answer it; anywhere else nothing does
-	unanswered := func() []byte {
-		if home.OnHome {
-			return s.forward(h, question, q)
-		}
-		return reply(h, question, dnsmessage.RCodeNameError)
+	var last []netip.Addr
+	if s.Known != nil {
+		last = s.Known(name)
 	}
+	known := len(last) > 0
+	// what a known home name gets when the home server can't say: the addresses it gave last
+	unanswered := func() []byte { return stale(h, question, last) }
 	if known && question.Type == dnsmessage.TypeAAAA {
 		return reply(h, question, dnsmessage.RCodeSuccess)
 	}
@@ -298,7 +296,7 @@ func (s *Server) sort(home Home, name string, out []byte) placement {
 		}
 		return atHome
 	}
-	if s.Unlearn != nil && s.Known != nil && s.Known(name) {
+	if s.Unlearn != nil && s.Known != nil && len(s.Known(name)) > 0 {
 		s.Unlearn(name)
 	}
 	if len(addrs) == 0 {
@@ -463,6 +461,33 @@ func inspect(msg []byte) (rcode dnsmessage.RCode, addrs []netip.Addr, ttl time.D
 		}
 	}
 	return h.RCode, addrs, time.Duration(least) * time.Second, true
+}
+
+// staleTTL is the TTL of an answer from the addresses the home server gave last: short, so the next
+// question goes to it again.
+const staleTTL = 30
+
+// stale is the answer to a known home name's question while the home server can't give one: its last
+// IPv4 addresses for an IPv4 question, no records (NODATA) for any other.
+func stale(h dnsmessage.Header, q dnsmessage.Question, addrs []netip.Addr) []byte {
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: h.ID, Response: true, RecursionDesired: h.RecursionDesired,
+		RecursionAvailable: true})
+	b.StartQuestions()
+	b.Question(q)
+	if q.Type == dnsmessage.TypeA {
+		b.StartAnswers()
+		for _, a := range addrs {
+			if a.Is4() {
+				b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: staleTTL},
+					dnsmessage.AResource{A: a.As4()})
+			}
+		}
+	}
+	out, err := b.Finish()
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 // reply is an answer with no records: rcode, or none found.

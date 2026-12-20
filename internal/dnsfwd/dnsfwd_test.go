@@ -184,12 +184,12 @@ type names struct {
 	health  []bool
 }
 
-func (n *names) Known(name string) bool {
+func (n *names) Known(name string) []netip.Addr {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	_, ok := n.known[name]
-	return ok
+	return n.known[name]
 }
+func (n *names) has(name string) bool { return len(n.Known(name)) > 0 }
 func (n *names) Learn(name string, addrs []netip.Addr) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -242,7 +242,7 @@ func TestHomeNamesByTheirAnswer(t *testing.T) {
 			t.Fatalf("the Wi-Fi's server was asked %s", q)
 		}
 	}
-	if !n.Known("nas.lan") || !n.Known("music.home.example.com") || n.Known("www.example.org") {
+	if !n.has("nas.lan") || !n.has("music.home.example.com") || n.has("www.example.org") {
 		t.Fatalf("learned %v", n.known)
 	}
 	if got := home.asked(); len(got) != 5 || len(slices.DeleteFunc(slices.Clone(got), func(q string) bool { return q != "A www.example.org." })) != 1 {
@@ -258,7 +258,7 @@ func TestAAAA(t *testing.T) {
 	var n names
 	srv := start(t, server(Home{Server: home.addr, Dial: direct, Inside: homeNet}, wifi, &n))
 	m := query(t, srv, "nas.lan.", dnsmessage.TypeAAAA)
-	if m.Header.RCode != dnsmessage.RCodeSuccess || len(m.Answers) != 0 || !n.Known("nas.lan") {
+	if m.Header.RCode != dnsmessage.RCodeSuccess || len(m.Answers) != 0 || !n.has("nas.lan") {
 		t.Fatalf("rcode %v answers %d known %v", m.Header.RCode, len(m.Answers), n.known)
 	}
 	query(t, srv, "www.example.org.", dnsmessage.TypeAAAA)
@@ -267,10 +267,10 @@ func TestAAAA(t *testing.T) {
 	}
 }
 
-// A name placed at home before is never asked of the Wi-Fi's server away from home: with the home server
-// out of reach (off, or the tunnel down) or not answering, it's NXDOMAIN. On a home Wi-Fi, the Wi-Fi's
-// own server may answer it.
-func TestKnownNameNeverLeaks(t *testing.T) {
+// A name placed at home before is never asked of the Wi-Fi's server: with the home server out of reach
+// (off, or the tunnel still connecting) or not answering, its IPv4 question gets the addresses the home
+// server gave last, so the app's connection waits on the tunnel; its other questions get no records.
+func TestKnownNameAnsweredFromLast(t *testing.T) {
 	wifi := serve(t, &fakeDNS{any: wifiAddr})
 	dead := netip.MustParseAddrPort("127.0.0.1:1") // nothing answers there
 	for what, home := range map[string]Home{
@@ -280,27 +280,26 @@ func TestKnownNameNeverLeaks(t *testing.T) {
 	} {
 		n := names{known: map[string][]netip.Addr{"nas.lan": {netip.MustParseAddr("192.168.1.20")}}}
 		srv := start(t, server(home, wifi, &n))
-		for _, typ := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeSRV} {
-			if m := query(t, srv, "nas.lan.", typ); m.Header.RCode != dnsmessage.RCodeNameError {
-				t.Fatalf("%s %v: rcode %v", what, typ, m.Header.RCode)
-			}
+		m := query(t, srv, "nas.lan.", dnsmessage.TypeA)
+		if got := a(t, m); got != "192.168.1.20" || m.Answers[0].Header.TTL != staleTTL {
+			t.Fatalf("%s: %v ttl %d", what, got, m.Answers[0].Header.TTL)
 		}
-		if m := query(t, srv, "nas.lan.", dnsmessage.TypeAAAA); m.Header.RCode != dnsmessage.RCodeSuccess || len(m.Answers) != 0 {
-			t.Fatalf("%s AAAA: rcode %v", what, m.Header.RCode)
+		for _, typ := range []dnsmessage.Type{dnsmessage.TypeAAAA, dnsmessage.TypeSRV} {
+			if m := query(t, srv, "nas.lan.", typ); m.Header.RCode != dnsmessage.RCodeSuccess || len(m.Answers) != 0 {
+				t.Fatalf("%s %v: rcode %v, %d answers", what, typ, m.Header.RCode, len(m.Answers))
+			}
 		}
 		if got := a(t, query(t, srv, "www.example.org.", dnsmessage.TypeA)); got != wifiAddr {
 			t.Fatalf("%s: another name got %v", what, got)
+		}
+		if !n.has("nas.lan") {
+			t.Fatalf("%s: forgotten", what)
 		}
 	}
 	for _, q := range wifi.asked() {
 		if strings.Contains(q, "nas.lan") {
 			t.Fatalf("the Wi-Fi's server was asked %s", q)
 		}
-	}
-	n := names{known: map[string][]netip.Addr{"nas.lan": {netip.MustParseAddr("192.168.1.20")}}}
-	srv := start(t, server(Home{Server: dead, Dial: direct, Inside: homeNet, OnHome: true}, wifi, &n))
-	if got := a(t, query(t, srv, "nas.lan.", dnsmessage.TypeA)); got != wifiAddr {
-		t.Fatalf("on a home Wi-Fi: %v", got)
 	}
 }
 
@@ -329,19 +328,19 @@ func TestUnlearn(t *testing.T) {
 	wifi := serve(t, &fakeDNS{any: wifiAddr})
 	n := names{known: map[string][]netip.Addr{"old.lan": {netip.MustParseAddr("192.168.1.9")}}}
 	srv := start(t, server(Home{Server: home.addr, Dial: direct, Inside: homeNet}, wifi, &n))
-	if got := a(t, query(t, srv, "old.lan.", dnsmessage.TypeA)); got != wifiAddr || n.Known("old.lan") {
+	if got := a(t, query(t, srv, "old.lan.", dnsmessage.TypeA)); got != wifiAddr || n.has("old.lan") {
 		t.Fatalf("%v, known %v", got, n.known)
 	}
 }
 
-// A home server's failure (SERVFAIL) is no answer: a known name isn't let out, nor dropped.
+// A home server's failure (SERVFAIL) is no answer: a known name gets its last addresses, and isn't dropped.
 func TestHomeServerFailure(t *testing.T) {
 	home := serve(t, &fakeDNS{zone: homeZone, rcode: dnsmessage.RCodeServerFailure})
 	wifi := serve(t, &fakeDNS{any: wifiAddr})
 	n := names{known: map[string][]netip.Addr{"nas.lan": {netip.MustParseAddr("192.168.1.20")}}}
 	srv := start(t, server(Home{Server: home.addr, Dial: direct, Inside: homeNet}, wifi, &n))
-	if m := query(t, srv, "nas.lan.", dnsmessage.TypeA); m.Header.RCode != dnsmessage.RCodeNameError || !n.Known("nas.lan") {
-		t.Fatalf("rcode %v known %v", m.Header.RCode, n.known)
+	if got := a(t, query(t, srv, "nas.lan.", dnsmessage.TypeA)); got != "192.168.1.20" || !n.has("nas.lan") {
+		t.Fatalf("%v, known %v", got, n.known)
 	}
 	if got := a(t, query(t, srv, "www.example.org.", dnsmessage.TypeA)); got != wifiAddr {
 		t.Fatal(got)
@@ -355,7 +354,7 @@ func TestTruncatedRetriedOverTCP(t *testing.T) {
 	if got := a(t, query(t, start(t, server(Home{Server: home.addr, Dial: direct, Inside: homeNet}, nil, &n)), "nas.lan.", dnsmessage.TypeA)); got != "192.168.1.20" {
 		t.Fatal(got)
 	}
-	if home.udp.Load() != 1 || home.tcp.Load() != 1 || !n.Known("nas.lan") {
+	if home.udp.Load() != 1 || home.tcp.Load() != 1 || !n.has("nas.lan") {
 		t.Fatalf("udp %d tcp %d known %v", home.udp.Load(), home.tcp.Load(), n.known)
 	}
 }

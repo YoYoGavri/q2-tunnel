@@ -21,7 +21,9 @@ type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 // Target is one listener: connections to Listen go to Dial.
 type Target struct{ Listen, Dial netip.AddrPort }
 
-const dialTimeout = 10 * time.Second
+// dialTimeout is how long a connection waits for the tunnel to carry it: on a Wi-Fi just joined, the
+// first handshake can take half a minute while the network settles.
+const dialTimeout = 30 * time.Second
 
 type listener struct {
 	l     net.Listener
