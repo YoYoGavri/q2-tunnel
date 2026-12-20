@@ -21,16 +21,29 @@ import (
 // be read. The gateway's MAC is the same on every access point and band of a home network, so another
 // network (a hotel's, with the same 192.168.x addresses) has another. Neither is a secret (a MAC is in
 // every Wi-Fi frame's clear header), so both are checked: a copy of both is a targeted attack.
+//
+// Security is its key management as wpa_supplicant reports it (WPA2-PSK, SAE, NONE for an open one). The
+// Q2 joins a network of a saved name only with that network's password, so a copy of a home Wi-Fi needs
+// its password too; an open one needs nothing, and isn't taken as a home (Open).
+//
+// DNS, kept for a saved home alone, are the private name servers it hands out: where its own DNS server
+// may be, to look for away from home. Same doesn't look at them.
 type Network struct {
-	SSID    string `json:"ssid,omitempty"`
-	Gateway string `json:"gateway,omitempty"`
+	SSID     string       `json:"ssid,omitempty"`
+	Gateway  string       `json:"gateway,omitempty"`
+	Security string       `json:"security,omitempty"`
+	DNS      []netip.Addr `json:"dns,omitempty"`
 }
+
+// Open is whether the network has no password: anyone can copy it.
+func (n Network) Open() bool { return n.Security == "NONE" }
 
 // Same reports whether now is the network n was read on: n knows its gateway's MAC (a Wi-Fi name
 // alone is anyone's to copy) and every part n knows matches now's. A part now can't read counts as
-// different.
+// different, and an open network is never the same: it would take no password to copy.
 func (n Network) Same(now Network) bool {
-	return n.Gateway != "" && n.Gateway == now.Gateway && (n.SSID == "" || n.SSID == now.SSID)
+	return n.Gateway != "" && n.Gateway == now.Gateway && (n.SSID == "" || n.SSID == now.SSID) &&
+		(n.Security == "" || n.Security == now.Security) && !now.Open()
 }
 
 // Here is the network the Q2 is on now, with the addresses the tunnel must not take from it.
@@ -51,7 +64,8 @@ var (
 // Current reads the network the Q2 is on now.
 func Current() Here {
 	h := Quick()
-	h.SSID = wifiSSID()
+	st := wifiStatus()
+	h.SSID, h.Security = st["ssid"], st["key_mgmt"]
 	if h.GatewayIP.IsValid() {
 		h.Gateway = gatewayMAC(h.GatewayIP)
 	}
@@ -87,16 +101,16 @@ func ownAddrs() []netip.Addr {
 
 var wpaSeq atomic.Int64
 
-// wifiSSID is the SSID wpa_supplicant is connected to, asked over its control socket (STATUS), or ""
-// when it isn't connected or can't be asked.
-func wifiSSID() string {
+// wifiStatus is wpa_supplicant's STATUS for the network it is connected to (ssid, key_mgmt, ...), asked
+// over its control socket, or nil when it isn't connected or can't be asked.
+func wifiStatus() map[string]string {
 	ents, _ := os.ReadDir(WPADir)
 	for _, e := range ents { // a socket per interface: wlan0 on the Q2
-		if s := wpaStatus(filepath.Join(WPADir, e.Name()))["ssid"]; s != "" {
-			return s
+		if st := wpaStatus(filepath.Join(WPADir, e.Name())); st["ssid"] != "" {
+			return st
 		}
 	}
-	return ""
+	return nil
 }
 
 // wpaStatus is a control socket's STATUS answer as its key=value lines, or nil. Each request binds its

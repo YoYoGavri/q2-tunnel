@@ -7,9 +7,13 @@
 //     listener on each port (internal/relay) that carries the connection through the tunnel. An app keeps
 //     the address it was set up with at home and can't tell the difference.
 //
-// Away from home the addresses stay on lo even while the tunnel can't connect: an app's connection then
-// fails, rather than going to whichever device has that address on a café's Wi-Fi, with the app's token.
-// Run undoes all of it when it ends, and a run that was killed is cleaned up at the next start.
+// Away from home the addresses stay on lo even while the tunnel can't connect, while it's turned off, and
+// after the app stops (Start with Wi-Fi on brings it back): an app's connection then fails, rather than
+// going to whichever device has that address on a café's Wi-Fi, with the app's token.
+//
+// With Home Names on, the app is also the Q2's name server (internal/dnsfwd, names.go): each name is asked
+// of the home DNS server first, which the app finds itself, and the names it places at home have their
+// addresses carried like the home servers' while away.
 package app
 
 import (
@@ -27,9 +31,11 @@ import (
 	"time"
 
 	"q2-tunnel/internal/conf"
+	"q2-tunnel/internal/dnsfwd"
 	"q2-tunnel/internal/homenet"
 	"q2-tunnel/internal/loopback"
 	"q2-tunnel/internal/relay"
+	"q2-tunnel/internal/resolvconf"
 	"q2-tunnel/internal/settings"
 	"q2-tunnel/internal/store"
 	"q2-tunnel/internal/tunnel"
@@ -48,7 +54,7 @@ type Tunnel interface {
 // Looper is internal/loopback's Manager.
 type Looper interface {
 	Sync([]netip.Addr) error
-	CleanupStale() error
+	Adopt() error
 	Close() error
 }
 
@@ -61,7 +67,6 @@ type Relayer interface {
 // Guard is internal/arpguard's.
 type Guard interface {
 	Set(bool) error
-	Recover() error
 }
 
 // Mode is what the app is doing.
@@ -69,7 +74,7 @@ type Mode int
 
 const (
 	NotSetUp Mode = iota // no config kept
-	Off                  // turned off on the page
+	Off                  // turned off on the page; away from home the home servers stay blocked
 	Home                 // on a home Wi-Fi: straight to the servers
 	Away                 // anywhere else: through the tunnel
 )
@@ -83,6 +88,7 @@ type Skip struct {
 // View is what the page shows, as of the last reconcile.
 type View struct {
 	Mode      Mode
+	AtHome    bool // on a saved home Wi-Fi, whatever the mode
 	Tunnel    tunnel.Status
 	Here      homenet.Here
 	Config    *conf.Config
@@ -91,31 +97,46 @@ type View struct {
 	MTU       int          // the tunnel's packet size: the one chosen on the page, else the config's
 	Claimed   []netip.Addr // home addresses on lo now
 	Skipped   []Skip
+	Known     []KnownName // names the home DNS server placed at home, by name: carried away from home
+	Names     Names
 	Problems  []string // what failed (an address or port the Q2 wouldn't take)
 }
 
 // App is the running app.
 type App struct {
-	Tun       Tunnel
-	Loop      Looper
-	Relay     Relayer
-	ARP       Guard
-	Here      func() homenet.Here
-	Quick     func() homenet.Here // the network's addresses alone, read at once (homenet.Quick); nil: none
-	Store     store.Store
-	Dir       string // the app's card folder (.tunnel)
-	StatePath string // Q2 Pod's status file (/tmp/q2-tunnel.state)
-	Every     time.Duration
-	Logf      func(string, ...any)
-	Now       func() time.Time
+	Tun        Tunnel
+	Loop       Looper
+	Relay      Relayer
+	ARP        Guard
+	Here       func() homenet.Here
+	Quick      func() homenet.Here // the network's addresses alone, read at once (homenet.Quick); nil: none
+	Store      store.Store
+	Dir        string        // the app's card folder (.tunnel)
+	StatePath  string        // Q2 Pod's status file (/tmp/q2-tunnel.state)
+	ResolvPath string        // /etc/resolv.conf; "": home names off
+	DNSAddr    string        // where the name server listens (127.0.0.1:53); "": home names off
+	Direct     dnsfwd.Dialer // how the Q2 reaches its home network at home; a net.Dialer's when nil
+	Every      time.Duration
+	Logf       func(string, ...any)
+	Now        func() time.Time
 
 	recon sync.Mutex // one reconcile at a time
 
-	mu     sync.Mutex
-	cfg    *conf.Config
-	where  store.Where
-	cfgErr string
-	view   View
+	mu       sync.Mutex
+	cfg      *conf.Config
+	where    store.Where
+	cfgErr   string
+	view     View
+	kept     kept        // what home names found (names.go)
+	find     finder      // the look for the home DNS server
+	health   health      // whether it answered lately
+	names    dnsfwd.Home // what the name server goes by now
+	dnsUp    bool        // the name server is listening
+	dnsErr   string      // why it isn't
+	lastHere homenet.Here
+
+	saveMu sync.Mutex     // one write of namesFile at a time
+	looks  sync.WaitGroup // looks for the home DNS server under way
 
 	// out guards the status file; stopping, set at a stop, keeps a reconcile still running from writing
 	// it again.
@@ -125,9 +146,11 @@ type App struct {
 
 	failing map[string]bool // the problems of the last reconcile, logged when they first came
 
-	// what the tunnel was last given (Reconcile's alone): a new config or packet size starts it again
-	applied    *conf.Config
-	appliedMTU int
+	// what the tunnel was last given (Reconcile's alone): a new config, packet size or keepalive starts it
+	// again
+	applied     *conf.Config
+	appliedMTU  int
+	appliedKeep string
 
 	holdMu    sync.Mutex
 	holdMode  string    // a timed Keep Wi-Fi On: "30m" or "1h"
@@ -154,13 +177,14 @@ func (a *App) View() View {
 	return a.view
 }
 
-// hosts are the home servers: the config's own (its /32 AllowedIPs) and the ones added on the page.
-func hosts(s settings.Settings, c *conf.Config) []netip.Addr {
+// hosts are the home servers: the config's own (its /32 AllowedIPs), the ones added on the page, and the
+// addresses of the names the home DNS server placed at home.
+func hosts(s settings.Settings, c *conf.Config, learned []netip.Addr) []netip.Addr {
 	var out []netip.Addr
 	if c != nil {
 		out = append(out, c.Hosts()...)
 	}
-	for _, h := range s.Hosts {
+	for _, h := range append(slices.Clone(s.Hosts), learned...) {
 		if !slices.Contains(out, h) {
 			out = append(out, h)
 		}
@@ -169,10 +193,10 @@ func hosts(s settings.Settings, c *conf.Config) []netip.Addr {
 }
 
 // claims sorts the home servers into those the tunnel takes on this network and those it can't.
-func claims(s settings.Settings, c *conf.Config, here homenet.Here) ([]netip.Addr, []Skip) {
+func claims(hs []netip.Addr, c *conf.Config, here homenet.Here) ([]netip.Addr, []Skip) {
 	var take []netip.Addr
 	var skip []Skip
-	for _, h := range hosts(s, c) {
+	for _, h := range hs {
 		switch {
 		case !loopback.Claimable(h):
 			skip = append(skip, Skip{h, "Not an address the tunnel can take"})
@@ -189,36 +213,61 @@ func claims(s settings.Settings, c *conf.Config, here homenet.Here) ([]netip.Add
 	return take, skip
 }
 
-// Reconcile brings lo, the listeners, the ARP guard, the tunnel and the status file in line with where
-// the Q2 is now.
+// noKeepalive is c with its peers' PersistentKeepalive taken out.
+func noKeepalive(c *conf.Config) *conf.Config {
+	cc := *c
+	cc.Peers = slices.Clone(c.Peers)
+	for i := range cc.Peers {
+		cc.Peers[i].Keepalive = 0
+	}
+	return &cc
+}
+
+// Reconcile brings lo, the listeners, the ARP guard, the tunnel, resolv.conf and the status file in line
+// with where the Q2 is now.
 func (a *App) Reconcile() { a.reconcile(a.Here(), false) }
 
 // reconcile is Reconcile on the network here. The addresses go on lo before the tunnel comes up, as
 // bringing it up can wait seconds on a name lookup: meanwhile an app's connection fails rather than
-// leaving on the Wi-Fi. quick is the first pass at a start (Run), on the network read in part: it
-// claims the addresses and touches nothing else.
+// leaving on the Wi-Fi. quick is a pass that claims the addresses and touches nothing else: the first at
+// a start (Run), on the network read in part, and one for addresses a home name just answered (Learn).
 func (a *App) reconcile(here homenet.Here, quick bool) {
 	a.recon.Lock()
 	defer a.recon.Unlock()
+	a.out.Lock()
+	stopping := a.stopping
+	a.out.Unlock()
+	if stopping { // a late pass (a look, a name learned) brings nothing back after a stop
+		return
+	}
 	s := settings.Load(a.Dir)
 	a.mu.Lock()
 	c, where, cfgErr := a.cfg, a.where, a.cfgErr
 	a.mu.Unlock()
 
+	atHome := s.IsHome(here.Network)
+	var wifi []netip.AddrPort // the Wi-Fi's name servers
+	if !quick {
+		wifi = a.wifiDNS()
+		if atHome {
+			a.noteHome(&s, here.Network, wifi)
+		}
+	}
 	mode := Away
 	switch {
 	case c == nil:
 		mode = NotSetUp
 	case s.Off:
 		mode = Off
-	case s.IsHome(here.Network):
+	case atHome:
 		mode = Home
 	}
 	failing := map[string]bool{}
+	known, learned := a.knownNow()
 	var take []netip.Addr
 	var skip []Skip
-	if mode == Away {
-		take, skip = claims(s, c, here)
+	if mode == Away || mode == Off && !atHome { // off away from home: blocked, not let out on the Wi-Fi
+		take, skip = claims(hosts(s, c, learned), c, here)
 	}
 	if len(take) > 0 { // before the addresses go on lo, so the Q2 never answers ARP for them
 		if err := a.ARP.Set(true); err != nil {
@@ -243,14 +292,23 @@ func (a *App) reconcile(here homenet.Here, quick bool) {
 			failing["ARP guard: "+err.Error()] = true
 		}
 	}
+
+	a.mu.Lock()
+	a.lastHere = here
+	a.mu.Unlock()
+	var names Names
 	if !quick {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if c != a.applied || s.MTU != a.appliedMTU {
-			if err := a.Tun.Configure(ctx, c, s.MTU); err != nil {
+		if c != a.applied || s.MTU != a.appliedMTU || s.Keepalive != a.appliedKeep {
+			give := c
+			if c != nil && s.Keepalive == "off" {
+				give = noKeepalive(c)
+			}
+			if err := a.Tun.Configure(ctx, give, s.MTU); err != nil {
 				failing["tunnel: "+err.Error()] = true
 			}
-			a.applied, a.appliedMTU = c, s.MTU
+			a.applied, a.appliedMTU, a.appliedKeep = c, s.MTU, s.Keepalive
 		}
 		wasUp := a.Tun.Status().Up
 		if err := a.Tun.SetUp(ctx, mode == Away); err != nil {
@@ -259,6 +317,27 @@ func (a *App) reconcile(here homenet.Here, quick bool) {
 		if mode == Away && !wasUp && len(take) > 0 {
 			go a.poke(take[0], s.AllPorts()[0]) // a handshake now, so the page and the icon show it
 		}
+
+		// after the tunnel, which a look for the home DNS server goes through
+		names = a.namesNow(s, c, mode, atHome, wifi)
+		a.out.Lock()
+		stopping := a.stopping
+		a.out.Unlock()
+		if names.Active && !stopping {
+			if _, err := resolvconf.ApplyChanged(a.ResolvPath, ""); err != nil {
+				failing["resolv.conf: "+err.Error()] = true
+				names.Active = false
+			}
+		} else {
+			names.Active = false
+		}
+		if !names.Active && a.ResolvPath != "" {
+			if err := resolvconf.Restore(a.ResolvPath); err != nil {
+				failing["resolv.conf: "+err.Error()] = true
+			}
+		}
+	} else {
+		names = a.View().Names // a quick pass leaves resolv.conf as it was
 	}
 
 	st := a.Tun.Status()
@@ -279,9 +358,53 @@ func (a *App) reconcile(here homenet.Here, quick bool) {
 			mtu = c.PacketSize()
 		}
 	}
-	a.view = View{Mode: mode, Tunnel: st, Here: here, Config: c, Where: where, ConfigErr: cfgErr, MTU: mtu,
-		Claimed: take, Skipped: skip, Problems: problems}
+	a.view = View{Mode: mode, AtHome: atHome, Tunnel: st, Here: here, Config: c, Where: where, ConfigErr: cfgErr,
+		MTU: mtu, Claimed: take, Skipped: skip, Known: known, Names: names, Problems: problems}
 	a.mu.Unlock()
+}
+
+// noteHome fills in what the saved home the Q2 is on lacks: its security, when it was saved before that
+// was read (an earlier version), so a copy of the Wi-Fi without its password no longer passes for it; and
+// the private name servers it hands out (wifi), a place to look for the home DNS server away from home.
+func (a *App) noteHome(s *settings.Settings, now homenet.Network, wifi []netip.AddrPort) {
+	var dns []netip.Addr
+	for _, w := range wifi {
+		if w.Addr().Is4() && w.Addr().IsPrivate() && len(dns) < 4 {
+			dns = append(dns, w.Addr())
+		}
+	}
+	changed := false
+	for i, h := range s.Homes {
+		if !h.Same(now) {
+			continue
+		}
+		if h.Security == "" && now.Security != "" {
+			s.Homes[i].Security = now.Security
+			changed = true
+		}
+		if len(dns) > 0 && !slices.Equal(h.DNS, dns) {
+			s.Homes[i].DNS = dns
+			changed = true
+		}
+	}
+	if changed {
+		if err := settings.Save(a.Dir, *s); err != nil {
+			a.logf("settings: %v", err)
+		}
+	}
+}
+
+// homeNames is what the name server goes by now.
+func (a *App) homeNames() dnsfwd.Home {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.names
+}
+
+// wifiDNS are the Wi-Fi's own name servers, from resolv.conf without ours.
+func (a *App) wifiDNS() []netip.AddrPort {
+	b, _ := os.ReadFile(a.ResolvPath)
+	return resolvconf.Upstreams(b)
 }
 
 // poke opens and closes a connection through the tunnel, which makes it shake hands with the home server.
@@ -320,22 +443,26 @@ func (a *App) writeState(mode Mode, st tunnel.Status, s settings.Settings) {
 	a.wrote = state
 }
 
-// release drops the status file for good: the first thing a stop does.
+// release drops the status file and puts resolv.conf back, for good: the first thing a stop does, at the
+// TERM itself, before anything that could wait (Q2 Pod's launcher KILLs the app 2 s on, and a resolv.conf
+// still naming our name server then would leave every name on the Q2 failing).
 func (a *App) release() {
 	a.out.Lock()
 	defer a.out.Unlock()
 	a.stopping = true
 	os.Remove(a.StatePath)
+	if a.ResolvPath != "" {
+		if err := resolvconf.Restore(a.ResolvPath); err != nil {
+			a.logf("resolv.conf: %v", err)
+		}
+	}
 }
 
-// Run cleans a killed run's leftovers, loads the kept config, reconciles every few seconds, and when ctx
-// ends undoes it all.
+// Run takes over what a stopped run left, starts the name server, loads the kept config, reconciles every
+// few seconds, and when ctx ends undoes it all, but what keeps the home servers blocked away from home.
 func (a *App) Run(ctx context.Context) error {
-	if err := a.Loop.CleanupStale(); err != nil {
+	if err := a.Loop.Adopt(); err != nil {
 		a.logf("%v", err)
-	}
-	if err := a.ARP.Recover(); err != nil {
-		a.logf("ARP guard: %v", err)
 	}
 	a.out.Lock()
 	a.stopping = false
@@ -343,6 +470,19 @@ func (a *App) Run(ctx context.Context) error {
 	go func() { <-ctx.Done(); a.release() }()
 	a.load()
 	go a.Tun.Maintain(ctx)
+	a.loadKept()
+	if a.DNSAddr != "" && a.ResolvPath != "" {
+		srv := &dnsfwd.Server{Home: a.homeNames, Upstream: a.wifiDNS, Known: a.knownHome, Learn: a.Learn,
+			Unlearn: a.Unlearn, Health: a.heard}
+		err := srv.Start(ctx, a.DNSAddr)
+		a.mu.Lock()
+		a.dnsUp = err == nil
+		if err != nil {
+			a.dnsErr = "Port 53 is taken, by another app's name server: home names are off"
+			a.logf("name server: %v", err)
+		}
+		a.mu.Unlock()
+	}
 
 	every := a.Every
 	if every == 0 {
@@ -369,11 +509,29 @@ func (a *App) Run(ctx context.Context) error {
 	}
 }
 
+// shutdown undoes the app's changes when it stops. Away from home, with Start with Wi-Fi on, the home
+// servers' addresses stay on lo (and the ARP guard with them): nothing answers on them, so an app's
+// connection fails until the next run, which takes them over (Loop.Adopt). Without Start with Wi-Fi
+// nothing would bring them back, so they go. resolv.conf is always put back: with no name server
+// listening, every name would fail.
 func (a *App) shutdown() {
 	a.release()
+	a.recon.Lock()
+	defer a.recon.Unlock()
+	v := a.View()
+	keep := len(v.Claimed) > 0 && !v.AtHome && settings.AutoStart(a.Dir)
 	a.Relay.Close()
-	a.Loop.Close()
-	a.ARP.Set(false)
+	if !keep {
+		a.Loop.Close()
+		a.ARP.Set(false)
+	} else {
+		a.logf("stopped away from home: %d home addresses stay blocked until the next start", len(v.Claimed))
+	}
+	if a.ResolvPath != "" {
+		if err := resolvconf.Restore(a.ResolvPath); err != nil {
+			a.logf("resolv.conf: %v", err)
+		}
+	}
 	a.Tun.Close()
 }
 
@@ -418,6 +576,7 @@ func (a *App) Forget() error {
 		return err
 	}
 	a.setConfig(nil, store.Nowhere, "")
+	a.forgetKept()
 	a.Reconcile()
 	return nil
 }
@@ -475,13 +634,19 @@ func (a *App) RemoveHost(h netip.Addr) error {
 	})
 }
 
-// AddHome saves the Wi-Fi the Q2 is on now as a home.
+// errOpenHome: an open Wi-Fi takes no password to copy, so it can't stand for home.
+var errOpenHome = errors.New("An open Wi-Fi can't be a home: anyone could copy it. Give it a password first")
+
+// AddHome saves the Wi-Fi the Q2 is on now as a home, with its security.
 func (a *App) AddHome() (string, error) {
 	here := a.Here()
 	if here.Gateway == "" {
 		return "", errors.New("Can't read this Wi-Fi's router yet. Try again in a moment")
 	}
-	n := homenet.Network{SSID: here.SSID, Gateway: here.Gateway}
+	if here.Open() {
+		return "", errOpenHome
+	}
+	n := homenet.Network{SSID: here.SSID, Gateway: here.Gateway, Security: here.Security}
 	msg := "Saved as a home Wi-Fi"
 	err := a.update(func(s *settings.Settings) error {
 		if s.IsHome(n) {
@@ -526,6 +691,42 @@ func (a *App) SetMTU(mtu int) error {
 	return a.update(func(s *settings.Settings) error { s.MTU = mtu; return nil })
 }
 
+// SetHomeDNS sets the home DNS server by hand, whichever kind, on its port; empty goes back to finding it
+// (Automatic). The message says what came of it.
+func (a *App) SetHomeDNS(text string) (string, error) {
+	dns, err := settings.ParseDNS(text)
+	if err != nil {
+		return "", err
+	}
+	if err := a.update(func(s *settings.Settings) error { s.HomeDNS = dns; return nil }); err != nil {
+		return "", err
+	}
+	v := a.View()
+	switch {
+	case !dns.IsValid() && v.Names.DNS.IsValid():
+		return "Automatic: found " + v.Names.DNS.Addr().String(), nil
+	case !dns.IsValid():
+		return "Automatic: looking for your home DNS server", nil
+	case v.Config != nil && !v.Config.Allows(dns.Addr()):
+		return "Saved, but the tunnel config doesn't carry " + dns.Addr().String() + ": it works at home only", nil
+	}
+	return "Home DNS server saved", nil
+}
+
+// SetNamesOn turns Home Names on or off, the choice kept.
+func (a *App) SetNamesOn(on bool) error {
+	return a.update(func(s *settings.Settings) error { s.NamesOff = !on; return nil })
+}
+
+// SetKeepalive sets keepalives: "off" whatever the config says, "" the config's. A tunnel that is up
+// starts again.
+func (a *App) SetKeepalive(mode string) error {
+	if mode != "" && mode != "off" {
+		return fmt.Errorf("unknown keepalive %q", mode)
+	}
+	return a.update(func(s *settings.Settings) error { s.Keepalive = mode; return nil })
+}
+
 // Probe is one address and port Check Connection tried, and whether it answered.
 type Probe struct {
 	AddrPort netip.AddrPort
@@ -550,7 +751,7 @@ func (a *App) Check(ctx context.Context) ([]Probe, string) {
 	case Off:
 		return nil, "Home Tunnel is off"
 	case Home:
-		list = hosts(s, v.Config)
+		list = hosts(s, v.Config, knownAddrs(v.Known))
 		var d net.Dialer
 		dial = d.DialContext
 	case Away:
@@ -647,4 +848,17 @@ func writeWhole(path, text string) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// knownAddrs are the known names' addresses, once each.
+func knownAddrs(known []KnownName) []netip.Addr {
+	var out []netip.Addr
+	for _, k := range known {
+		for _, x := range k.Addrs {
+			if !slices.Contains(out, x) {
+				out = append(out, x)
+			}
+		}
+	}
+	return out
 }

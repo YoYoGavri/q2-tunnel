@@ -27,6 +27,10 @@ type fakeApp struct {
 	mtu      *int
 	probes   []app.Probe
 	checkMsg string
+	dns      *string
+	namesOn  *bool
+	forgot2  []string // names forgotten
+	keep     *string
 }
 
 func (f *fakeApp) View() app.View      { return f.view }
@@ -41,13 +45,20 @@ func (f *fakeApp) AddHome() (string, error)         { return "Saved as a home Wi
 func (f *fakeApp) RemoveHome(i int) error           { f.forgot = append(f.forgot, i); return nil }
 func (f *fakeApp) SetPorts(string) error            { return nil }
 func (f *fakeApp) SetMTU(m int) error               { f.mtu = &m; return nil }
+func (f *fakeApp) SetHomeDNS(t string) (string, error) {
+	f.dns = &t
+	return "Home DNS saved", nil
+}
+func (f *fakeApp) SetNamesOn(on bool) error     { f.namesOn = &on; return nil }
+func (f *fakeApp) ForgetName(name string) error { f.forgot2 = append(f.forgot2, name); return nil }
+func (f *fakeApp) SetKeepalive(m string) error  { f.keep = &m; return nil }
 func (f *fakeApp) Check(context.Context) ([]app.Probe, string) {
 	return f.probes, f.checkMsg
 }
 func (f *fakeApp) WifiHoldStatus() (string, time.Duration) { return "off", 0 }
 func (f *fakeApp) SetWifiHold(string) error                { return nil }
 
-const cfgText = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.8.0.9/24\n" +
+const cfgText = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.8.0.2/24\n" +
 	"[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nEndpoint = home.example.org:51820\n" +
 	"AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n"
 
@@ -55,9 +66,9 @@ const cfgText = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBg
 const allCaps = "switch fieldtext wifihold options"
 
 var (
-	home  = homenet.Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff"}
-	cafe  = homenet.Network{SSID: "Cafe", Gateway: "11:22:33:44:55:66"}
-	encre = netip.MustParseAddr("192.168.1.200")
+	home = homenet.Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff"}
+	cafe = homenet.Network{SSID: "Cafe", Gateway: "11:22:33:44:55:66"}
+	nas  = netip.MustParseAddr("192.168.1.20")
 )
 
 type rig struct {
@@ -121,18 +132,19 @@ func row(t *testing.T, r q2spot.Reply, title string) q2spot.Row {
 func TestMenuIsFlat(t *testing.T) {
 	now := time.Unix(10000, 0)
 	v := app.View{Mode: app.Away, Config: cfg(t), MTU: 1280, Here: homenet.Here{Network: home},
-		Tunnel: tunnel.Status{Up: true, LastHandshake: now.Add(-12 * time.Second)}, Claimed: []netip.Addr{encre}}
-	r := newRig(t, v, allCaps, settings.Settings{Hosts: []netip.Addr{encre}, Ports: []uint16{8687, 1704}, Homes: []homenet.Network{home}})
+		Tunnel: tunnel.Status{Up: true, LastHandshake: now.Add(-12 * time.Second)}, Claimed: []netip.Addr{nas}}
+	r := newRig(t, v, allCaps, settings.Settings{Hosts: []netip.Addr{nas}, Ports: []uint16{8123, 5000}, Homes: []homenet.Network{home}})
 	m := r.h("menu", nil)
-	want := []string{"Home Tunnel", "Connected", "Check Connection", "Home Servers", "Extra Ports:", "Home Wi-Fi",
+	want := []string{"Home Tunnel", "Connected", "Check Connection", "Home Servers", "Home Names", "Extra Ports:", "Home Wi-Fi",
 		"Start with Wi-Fi", "Keep Wi-Fi On", "Packet Size", "Tunnel Config", "About"}
 	if m.Message != "refresh" || !reflect.DeepEqual(titles(m), want) {
 		t.Fatalf("message %q, rows\n%s", m.Message, lines(m))
 	}
 	for title, sub := range map[string]string{
 		"Connected":     "Last handshake 12 s ago",
-		"Home Servers":  "192.168.1.200",
-		"Extra Ports:":  "8687, 1704",
+		"Home Servers":  "192.168.1.20",
+		"Home Names":    "Off",
+		"Extra Ports:":  "8123, 5000",
 		"Home Wi-Fi":    "Home · on it now",
 		"Packet Size":   "Automatic · 1280",
 		"Tunnel Config": "home.example.org:51820",
@@ -142,7 +154,7 @@ func TestMenuIsFlat(t *testing.T) {
 			t.Errorf("%s: %q, want %q", title, got, sub)
 		}
 	}
-	if p := row(t, m, "Extra Ports:"); p.Kind != "field" || p.Position != "8687,1704" {
+	if p := row(t, m, "Extra Ports:"); p.Kind != "field" || p.Position != "8123,5000" {
 		t.Fatalf("ports %+v", p)
 	}
 	for _, x := range m.Rows {
@@ -179,15 +191,15 @@ func TestStatusNextSteps(t *testing.T) {
 		want string
 	}{
 		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: fresh}, settings.Settings{}, "Almost set up|Next: add your home server's address under Home Servers"},
-		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: fresh}, settings.Settings{Hosts: []netip.Addr{encre}}, "Connected|Next: at home, choose Home Wi-Fi below"},
-		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: fresh}, settings.Settings{Hosts: []netip.Addr{encre}, Homes: []homenet.Network{home}}, "Connected|Last handshake 3 s ago"},
-		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: tunnel.Status{Up: true}}, settings.Settings{Hosts: []netip.Addr{encre}, Homes: []homenet.Network{home}}, "Connecting…|"},
-		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: tunnel.Status{Up: true, Tx: 900}}, settings.Settings{Hosts: []netip.Addr{encre}}, "No answer from home|"},
-		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: tunnel.Status{Up: true, ResolveErr: "can't look up home.example.org"}}, settings.Settings{Hosts: []netip.Addr{encre}}, "Can't find your home server|can't look up home.example.org"},
-		{app.View{Mode: app.Home, Config: cfg(t)}, settings.Settings{Hosts: []netip.Addr{encre}, Homes: []homenet.Network{home}}, "At home|"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: fresh}, settings.Settings{Hosts: []netip.Addr{nas}}, "Connected|Next: at home, choose Home Wi-Fi below"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: fresh}, settings.Settings{Hosts: []netip.Addr{nas}, Homes: []homenet.Network{home}}, "Connected|Last handshake 3 s ago"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: tunnel.Status{Up: true}}, settings.Settings{Hosts: []netip.Addr{nas}, Homes: []homenet.Network{home}}, "Connecting…|"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: tunnel.Status{Up: true, Tx: 900}}, settings.Settings{Hosts: []netip.Addr{nas}}, "No answer from home|"},
+		{app.View{Mode: app.Away, Config: cfg(t), Tunnel: tunnel.Status{Up: true, ResolveErr: "can't look up home.example.org"}}, settings.Settings{Hosts: []netip.Addr{nas}}, "Can't find your home server|can't look up home.example.org"},
+		{app.View{Mode: app.Home, Config: cfg(t)}, settings.Settings{Hosts: []netip.Addr{nas}, Homes: []homenet.Network{home}}, "At home|"},
 		{app.View{Mode: app.Off, Config: cfg(t)}, settings.Settings{}, "Off|"},
-		{app.View{Mode: app.Away, Config: cfg(t), Where: store.Card}, settings.Settings{Hosts: []netip.Addr{encre}}, "Warning: config kept on the SD card|"},
-		{app.View{Mode: app.Away, Config: cfg(t), Problems: []string{"listen 192.168.1.200:80: in use"}}, settings.Settings{Hosts: []netip.Addr{encre}}, "Problem|listen 192.168.1.200:80: in use"},
+		{app.View{Mode: app.Away, Config: cfg(t), Where: store.Card}, settings.Settings{Hosts: []netip.Addr{nas}}, "Warning: config kept on the SD card|"},
+		{app.View{Mode: app.Away, Config: cfg(t), Problems: []string{"listen 192.168.1.20:80: in use"}}, settings.Settings{Hosts: []netip.Addr{nas}}, "Problem|listen 192.168.1.20:80: in use"},
 	} {
 		r := newRig(t, tc.v, allCaps, tc.s)
 		if got := lines(r.h("menu", nil)); !strings.Contains(got, tc.want) {
@@ -200,12 +212,12 @@ func TestStatusNextSteps(t *testing.T) {
 func TestCheckPage(t *testing.T) {
 	r := newRig(t, app.View{Mode: app.Away, Config: cfg(t)}, allCaps, settings.Settings{})
 	ap := netip.MustParseAddrPort
-	r.app.probes = []app.Probe{{AddrPort: ap("192.168.1.200:80"), OK: true}, {AddrPort: ap("192.168.1.200:443")},
-		{AddrPort: ap("192.168.1.200:1704"), OK: true}, {AddrPort: ap("192.168.1.200:8687"), OK: true}}
+	r.app.probes = []app.Probe{{AddrPort: ap("192.168.1.20:80"), OK: true}, {AddrPort: ap("192.168.1.20:443")},
+		{AddrPort: ap("192.168.1.20:5000"), OK: true}, {AddrPort: ap("192.168.1.20:8123"), OK: true}}
 	r.app.checkMsg = "Through the tunnel"
 	got := lines(r.h("check", nil))
-	want := "Through the tunnel|3 of 4 answer\n192.168.1.200:80|Answers\n192.168.1.200:1704|Answers\n" +
-		"192.168.1.200:8687|Answers\n192.168.1.200:443|No answer"
+	want := "Through the tunnel|3 of 4 answer\n192.168.1.20:80|Answers\n192.168.1.20:5000|Answers\n" +
+		"192.168.1.20:8123|Answers\n192.168.1.20:443|No answer"
 	if got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
 	}
@@ -221,15 +233,15 @@ func TestHostsPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	gw := netip.MustParseAddr("192.168.1.1")
-	v := app.View{Mode: app.Away, Config: c, Claimed: []netip.Addr{netip.MustParseAddr("10.8.0.1"), encre},
+	v := app.View{Mode: app.Away, Config: c, Claimed: []netip.Addr{netip.MustParseAddr("10.8.0.1"), nas},
 		Skipped: []app.Skip{{Addr: gw, Why: "This Wi-Fi's router has the same address"}}}
-	r := newRig(t, v, allCaps, settings.Settings{Hosts: []netip.Addr{encre, gw}, Ports: []uint16{8687}})
+	r := newRig(t, v, allCaps, settings.Settings{Hosts: []netip.Addr{nas, gw}, Ports: []uint16{8123}})
 	p := r.h("hosts", nil)
 	want := "10.8.0.1|Through the tunnel here · from your tunnel config\n" +
-		"192.168.1.200|Through the tunnel here\n" +
+		"192.168.1.20|Through the tunnel here\n" +
 		"192.168.1.1|This Wi-Fi's router has the same address\n" +
 		"Add Address:|As your apps use it at home, such as 192.168.1.50\n" +
-		"Ports Carried|80, 443, 4533, 8096, 8687, 8920, 32400\n" +
+		"Ports Carried|80, 443, 4533, 8096, 8123, 8920, 32400\n" +
 		"To remove an address|Hold Play/Pause on it"
 	if got := lines(p); got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
@@ -237,7 +249,7 @@ func TestHostsPage(t *testing.T) {
 	if own := p.Rows[0]; own.Kind != "info" || own.Position != "" {
 		t.Fatalf("the config's own can be removed: %+v", own)
 	}
-	if added := p.Rows[1]; added.Kind != "info" || added.Position != "hostopts" || added.Context != "192.168.1.200" {
+	if added := p.Rows[1]; added.Kind != "info" || added.Position != "hostopts" || added.Context != "192.168.1.20" {
 		t.Fatalf("added %+v: Centre must not delete, Play/Pause held must offer Remove", added)
 	}
 	if m := r.h("menu", nil); row(t, m, "Home Servers").Subtitle != "10.8.0.1 and 2 more · 1 not through the tunnel here" {
@@ -248,15 +260,15 @@ func TestHostsPage(t *testing.T) {
 // Play/Pause held on a server offers Q2 Pod's hold menu, whose Remove removes it at once; firmware
 // without the menu takes a second hold instead.
 func TestHoldToRemove(t *testing.T) {
-	r := newRig(t, app.View{Mode: app.Away, Config: cfg(t)}, allCaps, settings.Settings{Hosts: []netip.Addr{encre}, Homes: []homenet.Network{home, cafe}})
-	m := r.h("hostopts", []string{"192.168.1.200"})
-	if m.Message != "options" || len(m.Rows) != 1 || m.Rows[0] != (q2spot.Row{Kind: "action", URI: "rmhost", Title: "Remove", Context: "192.168.1.200"}) {
+	r := newRig(t, app.View{Mode: app.Away, Config: cfg(t)}, allCaps, settings.Settings{Hosts: []netip.Addr{nas}, Homes: []homenet.Network{home, cafe}})
+	m := r.h("hostopts", []string{"192.168.1.20"})
+	if m.Message != "options" || len(m.Rows) != 1 || m.Rows[0] != (q2spot.Row{Kind: "action", URI: "rmhost", Title: "Remove", Context: "192.168.1.20"}) {
 		t.Fatalf("%+v", m)
 	}
 	if len(r.app.removed) != 0 {
 		t.Fatal("removed before Remove was picked")
 	}
-	if got := r.h("rmhost", []string{"192.168.1.200"}); got.Message != "Removed 192.168.1.200" || len(r.app.removed) != 1 {
+	if got := r.h("rmhost", []string{"192.168.1.20"}); got.Message != "Removed 192.168.1.20" || len(r.app.removed) != 1 {
 		t.Fatalf("%+v", got)
 	}
 	if m := r.h("homeopts", []string{"1"}); m.Message != "options" || m.Rows[0].URI != "rmhome" || m.Rows[0].Title != "Forget" || m.Rows[0].Context != "1" {
@@ -267,15 +279,15 @@ func TestHoldToRemove(t *testing.T) {
 		t.Fatalf("forgot %v", r.app.forgot)
 	}
 
-	old := newRig(t, app.View{Mode: app.Away, Config: cfg(t)}, "switch", settings.Settings{Hosts: []netip.Addr{encre}})
-	if m := old.h("hostopts", []string{"192.168.1.200"}); m.Message != "Hold again to remove 192.168.1.200" || len(old.app.removed) != 0 {
+	old := newRig(t, app.View{Mode: app.Away, Config: cfg(t)}, "switch", settings.Settings{Hosts: []netip.Addr{nas}})
+	if m := old.h("hostopts", []string{"192.168.1.20"}); m.Message != "Hold again to remove 192.168.1.20" || len(old.app.removed) != 0 {
 		t.Fatalf("%+v", m)
 	}
 	*old.now = old.now.Add(11 * time.Second)
-	if old.h("hostopts", []string{"192.168.1.200"}); len(old.app.removed) != 0 {
+	if old.h("hostopts", []string{"192.168.1.20"}); len(old.app.removed) != 0 {
 		t.Fatal("a hold 11 s later removed it")
 	}
-	if m := old.h("hostopts", []string{"192.168.1.200"}); m.Message != "Removed 192.168.1.200" || len(old.app.removed) != 1 {
+	if m := old.h("hostopts", []string{"192.168.1.20"}); m.Message != "Removed 192.168.1.20" || len(old.app.removed) != 1 {
 		t.Fatalf("%+v", m)
 	}
 }
@@ -337,8 +349,8 @@ func TestConfigPage(t *testing.T) {
 	r := newRig(t, app.View{Config: cfg(t), Where: store.Internal}, allCaps, settings.Settings{})
 	p := r.h("config", nil)
 	got := lines(p)
-	for _, want := range []string{"Home Server|home.example.org:51820", "This Q2 in the Tunnel|10.8.0.9/24",
-		"Carried|0.0.0.0/0", "Preshared Key|No: your server can add one for each client", "Kept In|The Q2's internal storage", "Keepalive every 25 s|", "Replace Config|", "Forget Config|Press twice"} {
+	for _, want := range []string{"Home Server|home.example.org:51820", "This Q2 in the Tunnel|10.8.0.2/24",
+		"Carried|0.0.0.0/0", "Preshared Key|No: your server can add one for each client", "Kept In|The Q2's internal storage", "Keepalive|Every 25 s, as your config has it", "Replace Config|", "Forget Config|Press twice"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("want %q in\n%s", want, got)
 		}
@@ -361,5 +373,109 @@ func TestUnknownOp(t *testing.T) {
 	r := newRig(t, app.View{}, allCaps, settings.Settings{})
 	if got := r.h("nonsense", nil); got.Status != "unsupported" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// Off says what it does where the Q2 is: blocked away from home, direct at home.
+func TestOffWording(t *testing.T) {
+	away := newRig(t, app.View{Mode: app.Off, Config: cfg(t)}, allCaps, settings.Settings{Hosts: []netip.Addr{nas}})
+	if got := lines(away.h("menu", nil)); !strings.Contains(got, "Off|Your home servers are blocked on this Wi-Fi") {
+		t.Fatalf("%s", got)
+	}
+	home := newRig(t, app.View{Mode: app.Off, AtHome: true, Config: cfg(t)}, allCaps, settings.Settings{Hosts: []netip.Addr{nas}})
+	if got := lines(home.h("menu", nil)); !strings.Contains(got, "Off|At home, apps reach your home servers directly") {
+		t.Fatalf("%s", got)
+	}
+}
+
+// Home Names: the switch, what they do, the home DNS server found (or typed), and the names it placed at
+// home, each forgotten from Play/Pause's hold menu.
+func TestHomeNamesPage(t *testing.T) {
+	v := app.View{Mode: app.Away, Config: cfg(t),
+		Known: []app.KnownName{{Name: "music.home.example.com", Addrs: []netip.Addr{nas}}, {Name: "nas.lan", Addrs: []netip.Addr{nas}}},
+		Names: app.Names{On: true, State: app.NamesOn, DNS: netip.MustParseAddrPort("192.168.1.2:53"), How: app.HowWifi, Active: true}}
+	r := newRig(t, v, allCaps, settings.Settings{})
+	if sub := row(t, r.h("menu", nil), "Home Names").Subtitle; sub != "Via 192.168.1.2" {
+		t.Fatalf("%q", sub)
+	}
+	p := r.h("names", nil)
+	want := "Home Names|on\n" +
+		"On|Each name is asked of your home DNS server first, through the tunnel; names it doesn't place at home go to the Wi-Fi's\n" +
+		"DNS Server:|Automatic · 192.168.1.2, found on your home Wi-Fi\n" +
+		"music.home.example.com|192.168.1.20 · at home\n" +
+		"nas.lan|192.168.1.20 · at home\n" +
+		"To forget a name|Hold Play/Pause on it\n" +
+		"Other names|Go to the Wi-Fi's DNS, as before"
+	if got := lines(p); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	if d := p.Rows[2]; d.Kind != "field" || d.Position != "" {
+		t.Fatalf("automatic: %+v", d)
+	}
+	if k := p.Rows[4]; k.Kind != "info" || k.Position != "nameopts" || k.Context != "nas.lan" {
+		t.Fatalf("a name %+v: Centre must not forget, Play/Pause held must offer Forget", k)
+	}
+	if m := r.h("nameopts", []string{"nas.lan"}); m.Message != "options" || m.Rows[0] != (q2spot.Row{Kind: "action", URI: "rmname", Title: "Forget", Context: "nas.lan"}) {
+		t.Fatalf("%+v", m)
+	}
+	if m := r.h("rmname", []string{"nas.lan"}); m.Message != "Forgot nas.lan" || !reflect.DeepEqual(r.app.forgot2, []string{"nas.lan"}) {
+		t.Fatalf("%+v", m)
+	}
+	r.h("setdns", []string{"192.168.1.10:5335"})
+	r.h("namesswitch", nil)
+	if *r.app.dns != "192.168.1.10:5335" || *r.app.namesOn {
+		t.Fatal("not set")
+	}
+
+	typed := newRig(t, app.View{Config: cfg(t), Names: app.Names{On: true, State: app.NamesOn, DNS: netip.MustParseAddrPort("192.168.1.10:5335"), How: app.HowSet}},
+		allCaps, settings.Settings{HomeDNS: netip.MustParseAddrPort("192.168.1.10:5335")})
+	if d := typed.h("names", nil).Rows[2]; d.Subtitle != "192.168.1.10:5335 · typed here; empty for automatic" || d.Position != "192.168.1.10:5335" {
+		t.Fatalf("typed: %+v", d)
+	}
+	for _, c := range []struct {
+		names app.Names
+		known []app.KnownName
+		label string
+		state string
+	}{
+		{app.Names{}, nil, "Off", "Off|Names go to the Wi-Fi's DNS, as without the app"},
+		{app.Names{On: true, State: app.NamesLooking}, nil, "Looking for your home DNS server…", "Looking for your home DNS server…|Asking your tunnel config's, your home Wi-Fi's and your home servers"},
+		{app.Names{On: true, State: app.NamesNone, Tried: 3}, nil, "No home DNS server found", "No home DNS server found|None of 3 places answered: add the device that runs it under Home Servers, or type it below"},
+		{app.Names{On: true, State: app.NamesNone}, nil, "No home DNS server found", "No home DNS server found|Nothing to ask yet: save your home Wi-Fi at home, add the device that runs it under Home Servers, or type it below"},
+		{app.Names{On: true, State: app.NamesPaused}, []app.KnownName{{Name: "nas.lan", Addrs: []netip.Addr{nas}}}, "Paused while Home Tunnel is off", "Paused|Home Tunnel is off: the names below aren't asked of this Wi-Fi"},
+		{app.Names{On: true, State: app.NamesWifi, DNS: netip.MustParseAddrPort("192.168.1.1:53")}, nil, "At home: through your Wi-Fi's DNS", "On|At home your Wi-Fi's DNS is your home DNS server: names go straight to it"},
+		{app.Names{On: true, State: app.NamesOn, DNS: netip.MustParseAddrPort("192.168.1.2:53"), Problem: "No answer from your home DNS server, 192.168.1.2"}, nil, "No answer from 192.168.1.2", "No answer|No answer from your home DNS server, 192.168.1.2"},
+		{app.Names{On: true, State: app.NamesFailed, Problem: "Port 53 is taken, by another app's name server: home names are off"}, nil, "Off: Port 53 is taken, by another app's name server: home names are off", "Can't start|Port 53 is taken, by another app's name server: home names are off"},
+	} {
+		r := newRig(t, app.View{Config: cfg(t), Names: c.names, Known: c.known}, allCaps, settings.Settings{})
+		if got := row(t, r.h("menu", nil), "Home Names").Subtitle; got != c.label {
+			t.Errorf("label %q, want %q", got, c.label)
+		}
+		if got := r.h("names", nil).Rows[1]; got.Title+"|"+got.Subtitle != c.state {
+			t.Errorf("state %q, want %q", got.Title+"|"+got.Subtitle, c.state)
+		}
+	}
+	taken := newRig(t, app.View{Config: cfg(t), Names: app.Names{On: true, State: app.NamesFailed,
+		Problem: "Port 53 is taken, by another app's name server: home names are off"}}, allCaps, settings.Settings{})
+	if got := lines(taken.h("menu", nil)); !strings.Contains(got, "Problem|Port 53 is taken") {
+		t.Fatalf("%s", got)
+	}
+}
+
+func TestKeepalivePage(t *testing.T) {
+	r := newRig(t, app.View{Config: cfg(t)}, allCaps, settings.Settings{})
+	p := r.h("keepalive", nil)
+	if p.Rows[0].Title != "✓ From Config" || !strings.HasPrefix(p.Rows[0].Subtitle, "Every 25 s") || p.Rows[1].Title != "Off" || p.Rows[1].Context != "off" {
+		t.Fatalf("%s", lines(p))
+	}
+	if got := r.h("setkeepalive", []string{"off"}); got.Message != "Keepalive off" || *r.app.keep != "off" {
+		t.Fatalf("%+v", got)
+	}
+	settings.Save(r.dir, settings.Settings{Keepalive: "off"})
+	if p := r.h("keepalive", nil); p.Rows[1].Title != "✓ Off" {
+		t.Fatalf("%s", lines(p))
+	}
+	if sub := row(t, r.h("config", nil), "Keepalive").Subtitle; sub != "Off" {
+		t.Fatalf("%q", sub)
 	}
 }

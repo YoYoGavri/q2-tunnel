@@ -71,3 +71,32 @@ func TestSame(t *testing.T) {
 		t.Fatal("a home saved without its name didn't match its gateway")
 	}
 }
+
+// A home saved with its security takes it into account, and an open network is never a home: copying it
+// takes no password.
+func TestSameSecurity(t *testing.T) {
+	home := Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff", Security: "WPA2-PSK"}
+	for _, tc := range []struct {
+		now  Network
+		same bool
+	}{
+		{Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff", Security: "WPA2-PSK"}, true},
+		{Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff", Security: "NONE"}, false}, // an open copy
+		{Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff", Security: "SAE"}, false},
+		{Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff"}, false}, // security unreadable: not home
+	} {
+		if got := home.Same(tc.now); got != tc.same {
+			t.Errorf("%+v: same %v", tc.now, got)
+		}
+	}
+	old := Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff"} // saved by q2-v0.2, without security
+	if !old.Same(Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff", Security: "WPA2-PSK"}) {
+		t.Fatal("a home saved before security was read no longer matches")
+	}
+	if old.Same(Network{SSID: "Home", Gateway: "aa:bb:cc:dd:ee:ff", Security: "NONE"}) {
+		t.Fatal("an open copy matched an old home")
+	}
+	if !(Network{Security: "NONE"}).Open() || (Network{Security: "WPA2-PSK"}).Open() || (Network{}).Open() {
+		t.Fatal("Open")
+	}
+}

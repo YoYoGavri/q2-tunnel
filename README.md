@@ -4,23 +4,32 @@ A card app for the Shanling Q2 running [Q2 Pod](https://github.com/DiamondBond/q
 apps reach your home servers from any Wi-Fi, through an encrypted tunnel to the tunnel server you already
 run at home, such as wg-easy, PiVPN or your router's own.
 
-Set an app up at home as usual. Snapify, say, would use Encore at `ws://192.168.1.50`. Away from home
-the app keeps that same address, and Home Tunnel carries its connections home. On your home Wi-Fi it
-stands aside and the app connects directly.
+Set an app up at home as usual: a music app, say, would use your server at `http://192.168.1.50:4533`
+or `https://music.home.example.com`. Away from home the app keeps that same address, and Home Tunnel
+carries its connections home. On your home Wi-Fi it stands aside and the app connects directly.
 
 ## What it does
 
 - **One config file.** It uses the `.conf` file your tunnel server makes for each device, with an
   `[Interface]` and a `[Peer]` section. Copy it to the card and pick it on the Q2.
-- **Home or away, by itself.** On a Wi-Fi you saved as home (its name and its router), the tunnel is off
-  and apps go straight to your servers. On any other Wi-Fi it starts when Wi-Fi connects.
+- **Home or away, by itself.** On a Wi-Fi you saved as home (its name, its router and its security), the
+  tunnel is off and apps go straight to your servers. On any other Wi-Fi it starts when Wi-Fi connects.
 - **Your apps keep their home addresses.** Away from home, each home server's address answers on the Q2
-  itself, on the usual ports: web (80, 443, where Encore and reverse proxies answer), Navidrome (4533),
+  itself, on the usual ports: web (80, 443, where most web apps and reverse proxies answer), Navidrome (4533),
   Jellyfin (8096, 8920), Plex (32400), and any you add. Each connection goes through the tunnel unchanged,
   so HTTPS stays end to end.
 - **Safe on someone else's Wi-Fi.** Away from home, your servers' addresses stay pointed at the tunnel
-  even while it can't connect. An app then shows that it can't reach your server. It never sends its
-  login to whichever device has that address on a café's network.
+  even while it can't connect, while it's turned off, and after the app stops. An app then shows that it
+  can't reach your server. It never sends its login to whichever device has that address on a café's
+  network.
+- **Home names, with nothing to set up.** If your home has its own DNS server (your router, Pi-hole,
+  AdGuard Home, Unbound, or any other), Home Tunnel finds it: the one in your tunnel config, the one your
+  home Wi-Fi hands out, or one of your home servers that answers DNS. Each name the Q2 looks up is asked
+  of it first, directly at home and through the tunnel away. A name it answers with a home address (a
+  router's `nas.lan`, a local record such as `music.home.example.com`, or a public name that points home)
+  then works on the Q2 at home and away, its address carried through the tunnel by itself. Other names
+  are looked up through the Wi-Fi's DNS, as before. Without a home DNS server, Home Names stays out of
+  the way; **Home Names → DNS Server** takes one by hand if it isn't found.
 - **Check Connection** tries each server on each port and lists which answer.
 - **Status bar icon** while away: lit when the tunnel is connected, grey while not.
 - **Fits mobile networks.** Its packets are 1280 bytes at most, whatever the config's `MTU` says. The
@@ -50,16 +59,24 @@ Then, on another Wi-Fi, **Check Connection** should say it reached your server t
 - **Only your home servers go through the tunnel.** The Q2's kernel has no TUN device, so the tunnel runs
   inside the app: it carries connections to the addresses on **Home Servers**, on their ports, over TCP.
   Everything else goes out over the Wi-Fi you're on, as before.
-- **Addresses, not names.** Names are looked up through the Wi-Fi's DNS, as before. A name works if its
-  public DNS record points at your server's home address. Otherwise use the address.
+- **Names.** Without a home DNS server, names are looked up through the Wi-Fi's DNS, as before: a name
+  works if its public DNS record points at your server's home address. Otherwise use the address.
+- **Where the home DNS server is looked for.** Only private addresses your tunnel carries: the config's
+  `DNS` line, the DNS servers your saved home Wi-Fi hands out (noted while you're on it), and your home
+  servers. Elsewhere, type it under **Home Names → DNS Server**, with its port if it isn't 53.
+- **Your home DNS server must answer the tunnel.** Away from home it's asked from the Q2's tunnel address
+  (`10.8.0.x`, say). Many setups need nothing, as the server sees the tunnel as its own network. If Home
+  Names says it doesn't answer, let it answer the tunnel's addresses too: Pi-hole's **Permit all
+  origins**, AdGuard Home's allowed clients, dnsmasq's `local-service`, Unbound's `access-control`, or
+  your router's own setting.
 - **Your router's address.** If a home server has the same address as the router of the Wi-Fi you're on
   (`192.168.1.1`, say), that one can't go through the tunnel there, and the page says so.
 - **Jellyfin over plain HTTP** won't sign in away from home, tunnel or not: the Jellyfin app only uses a
   plain-HTTP server on the Wi-Fi it was set up on. Give Jellyfin an HTTPS address.
 - **Networks that block UDP** (some hotels, offices and countries) block the tunnel too. A phone's
   hotspot works where they don't.
-- **Bandwidth.** Lossless streams need your home's upload and the Wi-Fi you're on to keep up: Snapify's
-  is about 2.8 Mbit/s.
+- **Bandwidth.** Lossless streams need your home's upload and the Wi-Fi you're on to keep up: CD quality
+  is about 1.4 Mbit/s, hi-res several times that.
 
 ## Security and access
 
@@ -76,6 +93,11 @@ Home Tunnel runs as **root** (`root=1`), because it changes the Q2's network set
   anyone with the card can then use your tunnel. The `.conf` file you copied to the card is overwritten
   with zeros before it's deleted, so a recovery tool can't find the key in the card's free space. Delete
   the copy on your computer too: your tunnel server can always give you another.
+- While **Home Names** has a home DNS server, it runs a name server on `127.0.0.1:53` and puts it first
+  in `/etc/resolv.conf` (lines marked `# q2-tunnel`), taking it out again when it stops or Home Names is
+  turned off. Each name is asked of your home DNS server first; one it doesn't place at home goes to the
+  Wi-Fi's own name servers unchanged. What it found, the server and the names it placed at home with their
+  addresses, is kept in `.tunnel/userdata/homenames.json` so the next start knows at once.
 - Its page answers only Q2 Pod's player (root): other card apps can't turn the tunnel off or change what
   it carries. Its log, in `/tmp`, is root's alone.
 
@@ -85,20 +107,30 @@ What the tunnel protects:
   authenticated with your keys. A network in between sees encrypted UDP to your home's address and
   nothing else, and a fake server, even one a hostile network's DNS points you to, can't answer without
   your server's private key.
-- **Logins your apps send in the clear stay inside the tunnel away from home**, such as Snapify's Encore
-  token over `ws://`. Your home servers' addresses are taken over as Home Tunnel starts, before it has
+- **Logins your apps send in the clear stay inside the tunnel away from home**, such as a token sent over
+  `http://` or `ws://`. Your home servers' addresses are taken over as Home Tunnel starts, before it has
   worked out where it is, so an app that connects in those first seconds fails instead of reaching a
-  device that has that address on someone else's network.
+  device that has that address on someone else's network. Turned off away from home, Home Tunnel keeps
+  them blocked; stopped away from home with **Start with Wi-Fi** on, they stay blocked until it starts
+  again.
+- **Your home names stay private.** Once your home DNS server has placed a name at home, that name is
+  asked of it alone. Away from home, while it can't be reached (Home Tunnel off, or the tunnel down), the
+  Q2 is told the name doesn't exist, so a café's DNS neither sees it nor gets to send an app, and its
+  login, somewhere else.
+- **Only your own Wi-Fi counts as home.** Home is the Wi-Fi's name, its router and its security; the Q2
+  joins a network of that name only with its password, so a copy of it needs the password too. An open
+  Wi-Fi, which anyone can copy, can't be saved as home.
 - **Your home server shows nothing to the internet but the tunnel's port**, which answers no one without
   a valid key: a port scan finds nothing, and floods of fake handshakes are turned away cheaply.
 
 What it can't protect:
 
-- **With Home Tunnel off or stopped**, apps use their home addresses on whatever Wi-Fi you're on, as if
-  the app weren't there. An app that sends its login in the clear then sends it to whatever answers.
-  HTTPS on your server, where the app supports it, protects a login everywhere.
-- **A network that copies both your home Wi-Fi's name and your router's MAC address** reads as home.
-  That takes being near your home and setting out to fool this Q2.
+- **Stopped away from home with Start with Wi-Fi off**, or before Home Tunnel is set up, apps use their
+  home addresses on whatever Wi-Fi you're on, as if the app weren't there: nothing would bring it back to
+  carry them, so it lets them go. HTTPS on your server, where the app supports it, protects a login
+  everywhere.
+- **Someone who has your Wi-Fi password** can make a network that passes for your home: its name, your
+  router's MAC address and its security.
 - **A lost Q2 can reach your home** until you remove its peer on your tunnel server.
 - **A flood of real traffic at your home's internet connection** fills it, as it would without the
   tunnel. Only your provider can stop that.
@@ -108,16 +140,22 @@ deletes the app's folder, its settings, and the config in internal storage. **Tu
 Config** deletes the config without removing the app. If the Q2 is lost, remove its peer on your
 tunnel server.
 
-Besides the tunnel itself, it sends only a DNS lookup for your server's name, and one packet to the
-router of the Wi-Fi you're on, to learn its MAC address. On the card it reads only its own folder and
-the `.conf` file you pick.
+Besides the tunnel itself, it sends only a DNS lookup for your server's name (to the Wi-Fi's DNS) and one
+packet to the router of the Wi-Fi you're on, to learn its MAC address. With Home Names on, the Q2's
+lookups go to your home DNS server first, so it sees every name the Q2 looks up, as it does for your
+other devices at home; to find it, Home Tunnel asks each place it may be one question. On the card it
+reads only its own folder and the `.conf` file you pick.
 
 ## Battery
 
 The tunnel runs only away from home, and only while Wi-Fi is on. With **Smart Wi-Fi** on, Wi-Fi turns
 off after a while without use, and the tunnel with it. **Keep Wi-Fi On** keeps it up for 30
-minutes, an hour, or always. A `PersistentKeepalive` line in the config wakes the Wi-Fi at that interval.
-Without one, the tunnel still works for everything your apps start.
+minutes, an hour, or always. A `PersistentKeepalive` line in the config wakes the Wi-Fi at that interval;
+**Tunnel Config → Keepalive → Off** stops that whatever the config says. The tunnel still works for
+everything your apps start, as the Q2 starts every connection itself. Home Names asks your home DNS
+server once per name: a name it doesn't place at home goes straight to the Wi-Fi's DNS for up to 10
+minutes after, and while no home DNS server is found it's looked for less and less often, down to every
+15 minutes.
 
 ## Build
 

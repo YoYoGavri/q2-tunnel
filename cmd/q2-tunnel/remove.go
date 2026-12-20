@@ -8,9 +8,11 @@ import (
 )
 
 // removeScript outlives the app. The App Store's Remove stops the app, then deletes its card folder,
-// but not the login it keeps in internal storage: so, after a stop, this watches the card folder for
-// tries×gap seconds, and once it's gone with the card still mounted (a Remove, not the card taken out
-// or handed to USB storage, which take the folder with them) deletes the login's folder too.
+// but not the tunnel config it keeps in internal storage, with its private key: so, after a stop, this
+// watches the card folder for tries×gap seconds, and once it's gone with the card still mounted (a
+// Remove, not the card taken out or handed to USB storage, which take the folder with them) deletes the
+// config's folder too, and the home addresses a stop away from home left blocked on lo, putting the ARP
+// guard's values back. From q2-tailscale (MIT, third_party/q2-tailscale/LICENSE).
 //
 // A card pulled during the watch makes the folder look gone while /proc/mounts still lists the card
 // until it's unmounted, so the card must also still be readable, and the folder still gone after.
@@ -18,7 +20,18 @@ const removeScript = `dir=$1 card=$2 keys=$3 mounts=$4 tries=$5 gap=$6
 i=0
 while [ "$i" -lt "$tries" ]; do
 	if [ ! -e "$dir" ]; then
-		ls -a "$card" >/dev/null 2>&1 && grep -q " $card " "$mounts" && [ ! -e "$dir" ] && rm -rf "$keys"
+		ls -a "$card" >/dev/null 2>&1 && grep -q " $card " "$mounts" && [ ! -e "$dir" ] && {
+			rm -rf "$keys"
+			for a in $(ip -4 addr show dev lo 2>/dev/null | awk '$NF == "lo:q2tun" {print $2}'); do
+				ip addr del "$a" dev lo
+			done
+			if [ -f /tmp/q2-tunnel.arp ]; then
+				while IFS='=' read -r k v; do
+					case $k in arp_ignore | arp_announce) echo "$v" >"/proc/sys/net/ipv4/conf/all/$k" ;; esac
+				done </tmp/q2-tunnel.arp
+				rm -f /tmp/q2-tunnel.arp
+			fi
+		}
 		exit 0
 	fi
 	sleep "$gap"

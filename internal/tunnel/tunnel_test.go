@@ -68,6 +68,21 @@ func homeServer(t *testing.T, server, q2 keyPair, port int) {
 		hex.EncodeToString(server.priv[:]), port, hex.EncodeToString(q2.pub[:]))); err != nil {
 		t.Fatal(err)
 	}
+	u, err := tnet.ListenUDPAddrPort(netip.MustParseAddrPort("10.8.0.1:53")) // a home DNS server: echoes
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { u.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := u.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			u.WriteTo(append([]byte("home:"), buf[:n]...), from)
+		}
+	}()
 	l, err := tnet.ListenTCPAddrPort(netip.MustParseAddrPort("10.8.0.1:80"))
 	if err != nil {
 		t.Fatal(err)
@@ -75,10 +90,10 @@ func homeServer(t *testing.T, server, q2 keyPair, port int) {
 	t.Cleanup(func() { l.Close() })
 	go http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/big" { // full-size packets all the way: what stalled on a phone's hotspot at 1420
-			w.Write(bytes.Repeat([]byte("encore "), 300<<10/7))
+			w.Write(bytes.Repeat([]byte("music  "), 300<<10/7))
 			return
 		}
-		io.WriteString(w, "encore at home")
+		io.WriteString(w, "hello from home")
 	}))
 }
 
@@ -136,7 +151,7 @@ func TestReachesHomeServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, err := get(t, tun, "10.8.0.1:80")
-	if err != nil || body != "encore at home" {
+	if err != nil || body != "hello from home" {
 		t.Fatalf("body %q, err %v", body, err)
 	}
 	st := tun.Status()
@@ -160,7 +175,7 @@ func TestReachesHomeServer(t *testing.T) {
 	if err := tun.SetUp(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
-	if body, err := get(t, tun, "10.8.0.1:80"); err != nil || body != "encore at home" {
+	if body, err := get(t, tun, "10.8.0.1:80"); err != nil || body != "hello from home" {
 		t.Fatalf("second time: %q, %v", body, err)
 	}
 }
@@ -191,7 +206,7 @@ func TestLookupRetried(t *testing.T) {
 	}
 	fail = false
 	tun.resolve(context.Background())
-	if body, err := get(t, tun, "10.8.0.1:80"); err != nil || body != "encore at home" {
+	if body, err := get(t, tun, "10.8.0.1:80"); err != nil || body != "hello from home" {
 		t.Fatalf("after the retry: %q, %v", body, err)
 	}
 	if tun.needsLookup() {
@@ -251,7 +266,7 @@ func TestAppThroughRelayAndTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if b, _ := io.ReadAll(resp.Body); string(b) != "encore at home" {
+	if b, _ := io.ReadAll(resp.Body); string(b) != "hello from home" {
 		t.Fatalf("body %q", b)
 	}
 }
@@ -287,11 +302,48 @@ func TestChosenPacketSize(t *testing.T) {
 			t.Fatalf("mtu %d: %v", mtu, err)
 		}
 		b, err := io.ReadAll(resp.Body)
-		if err != nil || len(b) != 300<<10/7*len("encore ") {
+		if err != nil || len(b) != 300<<10/7*len("music  ") {
 			t.Fatalf("mtu %d: %d bytes, %v", mtu, len(b), err)
 		}
 		conn.Close()
 		cancel()
 		tun.Close()
+	}
+}
+
+// UDP goes through the tunnel too, as a home name's question to the home DNS server does away from home
+// (internal/dnsfwd dials it with the tunnel's Dial).
+func TestUDPThroughTunnel(t *testing.T) {
+	server, q2 := newKey(t), newKey(t)
+	port := freeUDPPort(t)
+	homeServer(t, server, q2, port)
+	tun := &Tunnel{Logf: t.Logf}
+	defer tun.Close()
+	tun.Configure(context.Background(), q2Config(t, server, q2, fmt.Sprintf("127.0.0.1:%d", port)), 0)
+	if err := tun.SetUp(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := tun.Dial(ctx, "udp", "10.8.0.1:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 64)
+	for i := 0; ; i++ { // the first datagram may wait on the handshake: ask again until it answers
+		c.Write([]byte("question"))
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := c.Read(buf)
+		if err == nil {
+			if string(buf[:n]) != "home:question" {
+				t.Fatalf("got %q", buf[:n])
+			}
+			return
+		}
+		if i == 4 {
+			t.Fatalf("no answer: %v", err)
+		}
 	}
 }

@@ -26,8 +26,8 @@ const (
 	MaxHomes = 4
 )
 
-// DefaultPorts every home address listens on: web (80, 443, where Encore and reverse proxies answer),
-// Navidrome (4533), Jellyfin (8096, 8920) and Plex (32400).
+// DefaultPorts every home address listens on: web (80, 443, where most web apps and reverse proxies
+// answer), Navidrome (4533), Jellyfin (8096, 8920) and Plex (32400).
 var DefaultPorts = []uint16{80, 443, 4533, 8096, 8920, 32400}
 
 // PacketSizes are the sizes Settings → Packet Size offers besides Automatic (conf.PacketSize, 1280 or
@@ -43,6 +43,12 @@ type Settings struct {
 	Off      bool              `json:"off,omitempty"`      // turned off on the page
 	WifiHold string            `json:"wifihold,omitempty"` // "always": keep Wi-Fi on while the app runs
 	MTU      int               `json:"mtu,omitempty"`      // one of PacketSizes; 0 is Automatic
+
+	// HomeDNS is the home DNS server typed on the page, whichever kind (a router, Pi-hole, AdGuard Home,
+	// Unbound, dnsmasq, ...), at its address and port; unset, the app finds it (Automatic).
+	HomeDNS   netip.AddrPort `json:"homedns,omitempty"`
+	NamesOff  bool           `json:"namesoff,omitempty"`  // Home Names turned off on the page
+	Keepalive string         `json:"keepalive,omitempty"` // "off": no keepalives whatever the config says; "": the config's
 }
 
 // Load reads dir's settings; a missing or unreadable file is the defaults.
@@ -60,7 +66,29 @@ func Load(dir string) Settings {
 	if !slices.Contains(PacketSizes, s.MTU) {
 		s.MTU = 0
 	}
+	if !s.HomeDNS.Addr().Is4() || s.HomeDNS.Port() == 0 {
+		s.HomeDNS = netip.AddrPort{}
+	}
+	if s.Keepalive != "off" {
+		s.Keepalive = ""
+	}
 	return s
+}
+
+// ParseDNS reads a DNS server's address, with its port or without (53): 192.168.1.10, 192.168.1.10:5335.
+// Empty is none.
+func ParseDNS(text string) (netip.AddrPort, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return netip.AddrPort{}, nil
+	}
+	if a, err := netip.ParseAddr(text); err == nil && a.Is4() {
+		return netip.AddrPortFrom(a, 53), nil
+	}
+	if ap, err := netip.ParseAddrPort(text); err == nil && ap.Addr().Is4() && ap.Port() != 0 {
+		return ap, nil
+	}
+	return netip.AddrPort{}, fmt.Errorf("Type an address such as 192.168.1.10, or 192.168.1.10:5335")
 }
 
 // Save writes dir's settings.

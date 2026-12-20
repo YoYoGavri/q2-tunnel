@@ -5,9 +5,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,11 +26,12 @@ import (
 	"q2-tunnel/internal/pages"
 	"q2-tunnel/internal/q2spot"
 	"q2-tunnel/internal/relay"
+	"q2-tunnel/internal/resolvconf"
 	"q2-tunnel/internal/store"
 	"q2-tunnel/internal/tunnel"
 )
 
-const version = "q2-v0.2"
+const version = "q2-v0.3"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -41,6 +45,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	statePath := fs.String("state", "/tmp/q2-tunnel.state", "Q2 Pod's status file for the app")
 	keys := fs.String("keys", "/mnt/data/apps/tunnel", "the Q2's internal storage for the tunnel config")
 	logPath := fs.String("log", "/tmp/q2-tunnel.log", "the log, capped at 256 KiB (one older copy kept)")
+	resolv := fs.String("resolv", "/etc/resolv.conf", "the resolver configuration home names put our name server in")
+	dns := fs.String("dns", "127.0.0.1:53", "where the name server for home names listens")
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -56,9 +62,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	tun := &tunnel.Tunnel{Logf: logf}
+	tun := &tunnel.Tunnel{Logf: logf, Resolve: wifiResolver(*resolv)}
 	a := &app.App{Tun: tun, Loop: &loopback.Manager{}, Relay: &relay.Relay{Dial: tun.Dial}, ARP: &arpguard.Guard{},
-		Here: homenet.Current, Quick: homenet.Quick, Store: store.Store{Keys: *keys, Card: *dir}, Dir: *dir, StatePath: *statePath, Logf: logf}
+		Here: homenet.Current, Quick: homenet.Quick, Store: store.Store{Keys: *keys, Card: *dir}, Dir: *dir,
+		StatePath: *statePath, ResolvPath: *resolv, DNSAddr: *dns, Logf: logf}
 	go func() {
 		h := pages.Handler(pages.Deps{App: a, Dir: *dir, Stop: stop, Version: version})
 		if err := q2spot.Serve(ctx, *socket, h); err != nil {
@@ -77,6 +84,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 	os.Remove(*socket)
 	logf("stopped")
 	return 0
+}
+
+// wifiResolver looks names up with the Wi-Fi's own name servers (resolv.conf's, but ours), never with
+// the app's: the tunnel server's name may be one the home DNS server answers, which the app's name server
+// would ask through the very tunnel the lookup is for.
+func wifiResolver(resolv string) func(ctx context.Context, host string) ([]netip.Addr, error) {
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		b, _ := os.ReadFile(resolv)
+		err := errors.New("the Wi-Fi has no name server")
+		for _, up := range resolvconf.Upstreams(b) {
+			var d net.Dialer
+			var c net.Conn
+			if c, err = d.DialContext(ctx, network, up.String()); err == nil {
+				return c, nil
+			}
+		}
+		return nil, err
+	}}
+	return func(ctx context.Context, host string) ([]netip.Addr, error) { return r.LookupNetIP(ctx, "ip", host) }
 }
 
 // tuneMemory keeps the heap small on the Q2 (128 MB, no swap): collected at half its live size again

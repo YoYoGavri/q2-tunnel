@@ -200,3 +200,26 @@ func TestRemovalNotHeldByBackOff(t *testing.T) {
 		t.Fatalf("have %v", m.Have())
 	}
 }
+
+// A run takes over the addresses the last one kept: those it still wants stay with no remove and re-add
+// between, the others go.
+func TestAdoptKeepsWithoutAGap(t *testing.T) {
+	f := &fake{show: show} // 100.64.0.9 labelled ours, 100.64.0.10 another program's
+	m := &Manager{Run: f.run}
+	if err := m.Adopt(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(m.Have(), []netip.Addr{netip.MustParseAddr("100.64.0.9")}) {
+		t.Fatalf("have %v", m.Have())
+	}
+	f.calls = nil
+	m.Sync([]netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("192.168.1.50")})
+	if got := cmds(f); !reflect.DeepEqual(got, []string{"addr add 192.168.1.50/32 dev lo label lo:q2tun"}) {
+		t.Fatalf("got %q", got)
+	}
+	f.calls = nil
+	m.Sync([]netip.Addr{netip.MustParseAddr("192.168.1.50")})
+	if got := cmds(f); !reflect.DeepEqual(got, []string{"addr del 100.64.0.9/32 dev lo"}) {
+		t.Fatalf("got %q", got)
+	}
+}

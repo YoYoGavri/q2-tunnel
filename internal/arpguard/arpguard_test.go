@@ -64,3 +64,17 @@ func TestKilledRunRecovered(t *testing.T) {
 		t.Fatalf("recovered: %s %s", read("arp_ignore"), read("arp_announce"))
 	}
 }
+
+// A run that left the guard on (it stopped away from home, its addresses kept on lo) is put back by the
+// next run's first Off, though that run never turned it on.
+func TestOffPutsBackAnEarlierRunsValues(t *testing.T) {
+	g, read := proc(t, "0", "0")
+	g.Set(true)
+	next := &Guard{Dir: g.Dir, Save: g.Save}
+	if err := next.Set(false); err != nil {
+		t.Fatal(err)
+	}
+	if read("arp_ignore") != "0" || read("arp_announce") != "0" {
+		t.Fatalf("%s %s", read("arp_ignore"), read("arp_announce"))
+	}
+}

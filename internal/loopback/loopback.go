@@ -77,6 +77,31 @@ func (m *Manager) CleanupStale() error {
 	return nil
 }
 
+// Adopt takes the addresses labelled ours that are on lo as this run's: a run that stopped away from home
+// keeps them there, so the home servers stay unreachable but through the tunnel until the next run, whose
+// first Sync keeps the ones it wants and removes the rest, with no moment between in which they're gone.
+func (m *Manager) Adopt() error {
+	out, err := m.run("-4", "addr", "show", "dev", "lo")
+	if err != nil {
+		return fmt.Errorf("ip addr show: %v: %s", err, out)
+	}
+	if m.have == nil {
+		m.have = map[netip.Addr]bool{}
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "inet" || f[len(f)-1] != Label {
+			continue
+		}
+		if p, err := netip.ParsePrefix(f[1]); err == nil && Claimable(p.Addr()) {
+			m.have[p.Addr()] = true
+		} else {
+			m.run("addr", "del", f[1], "dev", "lo")
+		}
+	}
+	return nil
+}
+
 // Sync makes our addresses on lo exactly want: each missing one added, each extra removed. Only
 // Claimable addresses are taken; any other makes it fail before changing anything.
 func (m *Manager) Sync(want []netip.Addr) error {

@@ -39,6 +39,10 @@ type App interface {
 	RemoveHome(int) error
 	SetPorts(string) error
 	SetMTU(int) error
+	SetHomeDNS(string) (string, error)
+	SetNamesOn(bool) error
+	ForgetName(string) error
+	SetKeepalive(string) error
 	Check(context.Context) ([]app.Probe, string)
 	WifiHoldStatus() (string, time.Duration)
 	SetWifiHold(string) error
@@ -222,6 +226,43 @@ func Handler(d Deps) q2spot.Handler {
 				return fail(err)
 			}
 			return say("Ports saved")
+		case "names":
+			return namesPage(d.App.View(), settings.Load(d.Dir), d.Caps())
+		case "setdns":
+			msg, err := d.App.SetHomeDNS(arg(0))
+			if err != nil {
+				return fail(err)
+			}
+			return say(msg)
+		case "namesswitch":
+			on := settings.Load(d.Dir).NamesOff // pressed: the other way
+			if err := d.App.SetNamesOn(on); err != nil {
+				return fail(err)
+			}
+			return say("Home Names " + strings.ToLower(onOff(on)))
+		case "nameopts": // Play/Pause held on a name found at home
+			if has(d.Caps(), "options") {
+				return options(q2spot.Row{Kind: "action", URI: "rmname", Title: "Forget", Context: arg(0)})
+			}
+			if !confirm("rmname " + arg(0)) {
+				return say("Hold again to forget " + arg(0))
+			}
+			fallthrough
+		case "rmname": // Forget, picked in the hold menu
+			if err := d.App.ForgetName(arg(0)); err != nil {
+				return fail(err)
+			}
+			return say("Forgot " + arg(0))
+		case "keepalive":
+			return keepalivePage(d.App.View(), settings.Load(d.Dir))
+		case "setkeepalive":
+			if err := d.App.SetKeepalive(arg(0)); err != nil {
+				return fail(err)
+			}
+			if arg(0) == "off" {
+				return say("Keepalive off")
+			}
+			return say("Keepalive as your config has it")
 		case "mtu":
 			return mtuPage(d.App.View(), settings.Load(d.Dir))
 		case "setmtu":
@@ -252,7 +293,7 @@ func Handler(d Deps) q2spot.Handler {
 			}
 			return say("Keep Wi-Fi On off")
 		case "config":
-			return configPage(d.App.View())
+			return configPage(d.App.View(), settings.Load(d.Dir))
 		case "forget":
 			if !confirm("forget") {
 				return say("Press again to forget the config")
@@ -306,8 +347,10 @@ func status(v app.View, s settings.Settings, now time.Time) q2spot.Row {
 		return info("Can't read the saved config", v.ConfigErr)
 	case v.Mode == app.NotSetUp:
 		return info("Not set up", "Copy your tunnel's .conf file to the card, then Set Up below")
+	case v.Mode == app.Off && v.AtHome:
+		return info("Off", "At home, apps reach your home servers directly")
 	case v.Mode == app.Off:
-		return info("Off", "Apps reach your home servers only at home")
+		return info("Off", "Your home servers are blocked on this Wi-Fi, not reached through the tunnel")
 	case len(own)+len(added) == 0:
 		return info("Almost set up", "Next: add your home server's address under Home Servers")
 	case v.Mode == app.Home:
@@ -340,6 +383,9 @@ func menu(a App, caps, dir string, now time.Time, version string) q2spot.Reply {
 	for _, p := range v.Problems {
 		r.Rows = append(r.Rows, info("Problem", p))
 	}
+	if v.Names.Problem != "" {
+		r.Rows = append(r.Rows, info("Problem", v.Names.Problem))
+	}
 	if v.Config == nil {
 		r.Rows = append(r.Rows, list("setup", "Set Up", "Choose your .conf file on the card"))
 	}
@@ -351,6 +397,7 @@ func menu(a App, caps, dir string, now time.Time, version string) q2spot.Reply {
 	r.Rows = append(r.Rows,
 		list("check", "Check Connection", "Tries each server on each port"),
 		list("hosts", "Home Servers", serversLabel(v, s)),
+		list("names", "Home Names", namesLabel(v)),
 		ports,
 		list("homes", "Home Wi-Fi", homesLabel(v, s)),
 		toggle(caps, "autostart", "Start with Wi-Fi", settings.AutoStart(dir)))
@@ -403,6 +450,117 @@ func serversLabel(v app.View, s settings.Settings) string {
 		label += fmt.Sprintf(" · %d not through the tunnel here", len(v.Skipped))
 	}
 	return label
+}
+
+// dnsText is a home DNS server as typed: its address, and its port when it isn't 53.
+func dnsText(ap netip.AddrPort) string {
+	if ap.Port() == 53 {
+		return ap.Addr().String()
+	}
+	return ap.String()
+}
+
+// namesLabel is Home Names' subtitle: what they're doing, and the home DNS server in use.
+func namesLabel(v app.View) string {
+	n := v.Names
+	switch n.State {
+	case app.NamesOff:
+		return "Off"
+	case app.NamesNotSetUp:
+		return "Set up the tunnel first"
+	case app.NamesFailed:
+		return "Off: " + n.Problem
+	case app.NamesLooking:
+		return "Looking for your home DNS server…"
+	case app.NamesNone:
+		return "No home DNS server found"
+	case app.NamesPaused:
+		return "Paused while Home Tunnel is off"
+	case app.NamesWifi:
+		return "At home: through your Wi-Fi's DNS"
+	}
+	if n.Problem != "" {
+		return "No answer from " + dnsText(n.DNS)
+	}
+	return "Via " + dnsText(n.DNS)
+}
+
+// foundWhere says where the home DNS server in use came from.
+func foundWhere(how string) string {
+	switch how {
+	case app.HowConfig:
+		return "in your tunnel config"
+	case app.HowWifi:
+		return "on your home Wi-Fi"
+	case app.HowServer:
+		return "on a home server"
+	}
+	return ""
+}
+
+// namesStatus is the row under Home Names' switch: what they do now, or what's missing.
+func namesStatus(v app.View) q2spot.Row {
+	n := v.Names
+	switch n.State {
+	case app.NamesOff:
+		return info("Off", "Names go to the Wi-Fi's DNS, as without the app")
+	case app.NamesNotSetUp:
+		return info("Not set up", "Set up the tunnel first")
+	case app.NamesFailed:
+		return info("Can't start", n.Problem)
+	case app.NamesLooking:
+		return info("Looking for your home DNS server…", "Asking your tunnel config's, your home Wi-Fi's and your home servers")
+	case app.NamesNone:
+		if n.Tried == 0 {
+			return info("No home DNS server found", "Nothing to ask yet: save your home Wi-Fi at home, add the device that runs it under Home Servers, or type it below")
+		}
+		return info("No home DNS server found", fmt.Sprintf("None of %d places answered: add the device that runs it under Home Servers, or type it below", n.Tried))
+	case app.NamesPaused:
+		if len(v.Known) > 0 && !v.AtHome {
+			return info("Paused", "Home Tunnel is off: the names below aren't asked of this Wi-Fi")
+		}
+		return info("Paused", "Home Tunnel is off")
+	case app.NamesWifi:
+		return info("On", "At home your Wi-Fi's DNS is your home DNS server: names go straight to it")
+	}
+	if n.Problem != "" {
+		return info("No answer", n.Problem)
+	}
+	if v.AtHome {
+		return info("On", "Each name is asked of your home DNS server first; names it doesn't place at home go to the Wi-Fi's")
+	}
+	return info("On", "Each name is asked of your home DNS server first, through the tunnel; names it doesn't place at home go to the Wi-Fi's")
+}
+
+// namesPage is home names: the switch, what they do, the home DNS server (found, or typed), and the names
+// it placed at home, carried away from home (Play/Pause held forgets one).
+func namesPage(v app.View, s settings.Settings, caps string) q2spot.Reply {
+	n := v.Names
+	rows := []q2spot.Row{toggle(caps, "namesswitch", "Home Names", n.On), namesStatus(v)}
+	dns := q2spot.Row{Kind: "field", URI: "setdns", Title: "DNS Server:", Subtitle: "Automatic"}
+	switch {
+	case s.HomeDNS.IsValid():
+		dns.Subtitle = dnsText(s.HomeDNS) + " · typed here; empty for automatic"
+		if has(caps, "fieldtext") {
+			dns.Position = dnsText(s.HomeDNS)
+		}
+	case n.DNS.IsValid():
+		dns.Subtitle = "Automatic · " + dnsText(n.DNS) + ", found " + foundWhere(n.How)
+	}
+	rows = append(rows, dns)
+	for _, k := range v.Known {
+		addrs := make([]string, len(k.Addrs))
+		for i, a := range k.Addrs {
+			addrs[i] = a.String()
+		}
+		rows = append(rows, q2spot.Row{Kind: "info", Title: k.Name, Subtitle: strings.Join(addrs, ", ") + " · at home",
+			Context: k.Name, Position: "nameopts"})
+	}
+	if len(v.Known) > 0 {
+		rows = append(rows, info("To forget a name", "Hold Play/Pause on it"))
+	}
+	rows = append(rows, info("Other names", "Go to the Wi-Fi's DNS, as before"))
+	return ok(rows...)
 }
 
 // homesLabel is Home Wi-Fi's subtitle: the saved home the Q2 is on, else the saved ones, else none.
@@ -606,7 +764,7 @@ func wifiHoldPage(a App) q2spot.Reply {
 }
 
 // configPage shows the kept config, without its keys, and replaces or forgets it.
-func configPage(v app.View) q2spot.Reply {
+func configPage(v app.View, s settings.Settings) q2spot.Reply {
 	c := v.Config
 	if c == nil {
 		return ok(info("No config", "Choose your .conf file on the card"), list("setup", "Set Up", ""))
@@ -638,13 +796,40 @@ func configPage(v app.View) q2spot.Reply {
 		info("Carried", strings.Join(allowed, ", ")),
 		info("Preshared Key", psk),
 		info("Kept In", where))
-	if s := keepalive(c); s > 0 {
-		rows = append(rows, info(fmt.Sprintf("Keepalive every %d s", s), "Keeps the tunnel open while idle, at some cost in battery"))
-	}
 	rows = append(rows,
+		list("keepalive", "Keepalive", keepaliveLabel(c, s)),
 		list("setup", "Replace Config", "From a .conf file on the card"),
 		q2spot.Row{Kind: "action", URI: "forget", Title: "Forget Config", Subtitle: "Press twice"})
 	return ok(rows...)
+}
+
+// keepaliveLabel is Keepalive's subtitle: off, or the config's.
+func keepaliveLabel(c *conf.Config, s settings.Settings) string {
+	switch n := keepalive(c); {
+	case s.Keepalive == "off":
+		return "Off"
+	case n > 0:
+		return fmt.Sprintf("Every %d s, as your config has it", n)
+	}
+	return "None in your config"
+}
+
+// keepalivePage is Keepalive's two choices, the one in use ticked.
+func keepalivePage(v app.View, s settings.Settings) q2spot.Reply {
+	cfgSub := "Your config has none"
+	if v.Config != nil {
+		if n := keepalive(v.Config); n > 0 {
+			cfgSub = fmt.Sprintf("Every %d s: keeps the tunnel open while idle, at some cost in battery", n)
+		}
+	}
+	from, off := "From Config", "Off"
+	if s.Keepalive == "off" {
+		off = "✓ " + off
+	} else {
+		from = "✓ " + from
+	}
+	return ok(q2spot.Row{Kind: "action", URI: "setkeepalive", Title: from, Subtitle: cfgSub},
+		q2spot.Row{Kind: "action", URI: "setkeepalive", Title: off, Subtitle: "Saves battery: the Q2 starts every connection itself", Context: "off"})
 }
 
 // keepalive is the shortest PersistentKeepalive of the peers, 0 when none has one.

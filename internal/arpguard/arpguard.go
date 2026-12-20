@@ -36,14 +36,16 @@ func (g *Guard) save() string {
 	return g.Save
 }
 
-// Set turns the guard on or off; asking for the state it is in does nothing.
+// Set turns the guard on or off. On does nothing when it's on already. Off puts back any values saved,
+// this run's or an earlier one's: a run that stopped away from home leaves the guard on with the home
+// addresses it kept on lo (internal/app), for the next run to take over or put back.
 func (g *Guard) Set(on bool) error {
-	if on == g.on {
-		return nil
-	}
 	if !on {
 		g.on = false
 		return g.Recover()
+	}
+	if g.on {
+		return nil
 	}
 	if _, err := os.Stat(g.save()); err != nil { // a killed run's values stay the ones to go back to
 		var b strings.Builder

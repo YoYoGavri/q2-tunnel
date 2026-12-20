@@ -1,8 +1,10 @@
 q2-tunnel includes or adapts:
 
-- q2-tailscale (https://github.com/js-surya/q2-tailscale), MIT: internal/relay and internal/q2spot,
-  internal/loopback (changed to take home network addresses), the remove watch (cmd/q2-tunnel/remove.go),
-  the card launcher, the build, licence and packaging scripts, the q2app autostart switch and Keep Wi-Fi On.
+- q2-tailscale (https://github.com/js-surya/q2-tailscale), MIT: internal/relay, internal/q2spot and
+  internal/resolvconf; internal/dnsfwd (from its internal/dnsd, changed to ask a home DNS server first and
+  tell home names by their answers); internal/loopback (changed to take home network addresses); the remove watch
+  (cmd/q2-tunnel/remove.go), the card launcher, the build, licence and packaging scripts, the q2app
+  autostart switch and Keep Wi-Fi On.
 - q2-jellyfin (https://github.com/A4Link/q2-jellyfin), MIT: reading the Wi-Fi's name and its router's
   MAC address (internal/homenet).
 - q2-subsonic (https://github.com/andsuor/q2-subsonic), MIT, through q2-tailscale: the launcher's shape,

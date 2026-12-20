@@ -3,13 +3,16 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,7 +46,8 @@ type fakeTun struct {
 	configures int
 	up         bool
 	st         tunnel.Status
-	reach      map[string]bool // what Dial reaches
+	reach      map[string]bool   // what Dial reaches (a closed connection)
+	route      map[string]string // what Dial reaches at another address (a fake server's)
 	dialed     []string
 	mu         sync.Mutex
 }
@@ -54,19 +58,32 @@ func (f *fakeTun) Configure(_ context.Context, c *conf.Config, mtu int) error {
 	return nil
 }
 func (f *fakeTun) SetUp(_ context.Context, up bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if up != f.up {
 		f.log.add(map[bool]string{true: "tunnel up", false: "tunnel down"}[up])
 	}
 	f.up = up
 	return nil
 }
-func (f *fakeTun) Status() tunnel.Status { s := f.st; s.Up = f.up; return s }
-func (f *fakeTun) Dial(_ context.Context, _, addr string) (net.Conn, error) {
+func (f *fakeTun) Status() tunnel.Status {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.st
+	s.Up = f.up
+	return s
+}
+func (f *fakeTun) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	f.mu.Lock()
 	f.dialed = append(f.dialed, addr)
-	ok := f.reach[addr]
+	ok, up := f.reach[addr], f.up
+	to, routed := f.route[addr]
 	f.mu.Unlock()
-	if !ok || !f.up {
+	if routed && up {
+		var d net.Dialer
+		return d.DialContext(ctx, network, to)
+	}
+	if !ok || !up {
 		return nil, errors.New("no answer")
 	}
 	a, b := net.Pipe()
@@ -74,7 +91,7 @@ func (f *fakeTun) Dial(_ context.Context, _, addr string) (net.Conn, error) {
 	return a, nil
 }
 func (f *fakeTun) Maintain(context.Context) {}
-func (f *fakeTun) Close()                   { f.up = false }
+func (f *fakeTun) Close()                   { f.mu.Lock(); f.up = false; f.mu.Unlock() }
 
 type fakeLoop struct {
 	log  *log
@@ -88,8 +105,8 @@ func (f *fakeLoop) Sync(want []netip.Addr) error {
 	f.have = want
 	return nil
 }
-func (f *fakeLoop) CleanupStale() error { return nil }
-func (f *fakeLoop) Close() error        { return f.Sync(nil) }
+func (f *fakeLoop) Adopt() error { return nil }
+func (f *fakeLoop) Close() error { return f.Sync(nil) }
 
 func addrs(as []netip.Addr) string {
 	var s []string
@@ -121,7 +138,7 @@ func (f *fakeARP) Recover() error { return nil }
 // keys made up for the tests
 const cfgText = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.8.0.2/24\n" +
 	"[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nEndpoint = home.example.org:51820\n" +
-	"AllowedIPs = 10.8.0.1/32, 192.168.1.0/24\n"
+	"AllowedIPs = 10.8.0.1/32, 192.168.1.0/24\nPersistentKeepalive = 25\n"
 
 var (
 	cafe = homenet.Here{Network: homenet.Network{SSID: "Cafe", Gateway: "11:22:33:44:55:66"},
@@ -150,9 +167,20 @@ func newRig(t *testing.T, withConf bool) *rig {
 	l := &log{}
 	r := &rig{log: l, tun: &fakeTun{log: l, reach: map[string]bool{}}, loop: &fakeLoop{log: l}, relay: &fakeRelay{},
 		arp: &fakeARP{log: l}, here: cafe, root: root}
+	var ended atomic.Bool
 	r.App = &App{Tun: r.tun, Loop: r.loop, Relay: r.relay, ARP: r.arp, Here: func() homenet.Here { return r.here },
 		Store: store.Store{Keys: filepath.Join(t.TempDir(), "keys"), Card: dir}, Dir: dir,
-		StatePath: filepath.Join(t.TempDir(), "q2-tunnel.state"), Logf: t.Logf}
+		StatePath: filepath.Join(t.TempDir(), "q2-tunnel.state"), Direct: direct,
+		Logf: func(f string, args ...any) {
+			if !ended.Load() {
+				t.Logf(f, args...)
+			}
+		}}
+	t.Cleanup(func() { // before the folders go: a look still under way ends, and nothing comes after it
+		r.release()
+		r.looks.Wait()
+		ended.Store(true)
+	})
 	if withConf {
 		os.WriteFile(filepath.Join(root, "peer1.conf"), []byte(cfgText), 0o644)
 		if _, err := r.Import("peer1.conf"); err != nil {
@@ -161,6 +189,16 @@ func newRig(t *testing.T, withConf bool) *rig {
 		r.log.take()
 	}
 	return r
+}
+
+// direct is the rig's way to the home network at home: this machine's own loopback alone, so a test never
+// sends anything to the network it runs on.
+func direct(ctx context.Context, network, addr string) (net.Conn, error) {
+	if !strings.HasPrefix(addr, "127.0.0.1:") {
+		return nil, errors.New("no network in tests")
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, network, addr)
 }
 
 func (r *rig) state(t *testing.T) string {
@@ -262,6 +300,8 @@ func TestAddHomeNeedsTheRouter(t *testing.T) {
 	}
 }
 
+// Off takes the tunnel down and the status bar icon away; away from home the addresses stay blocked
+// (TestOffAwayBlocks).
 func TestOff(t *testing.T) {
 	r := newRig(t, true)
 	r.Reconcile()
@@ -269,8 +309,11 @@ func TestOff(t *testing.T) {
 	if err := r.SetOn(false); err != nil {
 		t.Fatal(err)
 	}
-	if v := r.View(); v.Mode != Off || r.tun.up || len(r.loop.have) != 0 || r.arp.on || r.state(t) != "" {
+	if v := r.View(); v.Mode != Off || r.tun.up || r.state(t) != "" {
 		t.Fatalf("view %+v", v)
+	}
+	if got := r.log.take(); !reflect.DeepEqual(got, []string{"tunnel down"}) {
+		t.Fatalf("off away from home changed more than the tunnel: %q", got)
 	}
 }
 
@@ -319,10 +362,10 @@ func TestImportAndForget(t *testing.T) {
 }
 
 // Check Connection tries every address on every port and says which answered: 443 answering doesn't
-// hide 8687 not answering, as a single "reached" did.
+// hide 8123 not answering, as a single "reached" did.
 func TestCheck(t *testing.T) {
 	r := newRig(t, true)
-	settings.Save(r.Dir, settings.Settings{Ports: []uint16{8687}})
+	settings.Save(r.Dir, settings.Settings{Ports: []uint16{8123}})
 	r.Reconcile()
 	r.tun.reach["10.8.0.1:443"] = true
 	probes, msg := r.Check(context.Background())
@@ -433,6 +476,7 @@ func TestStartClaimsFirst(t *testing.T) {
 	r.here = home
 	r.AddHome()
 	r.log.take()
+	r.view = View{} // so the wait below is for the run's own pass at home
 	r.Every = time.Hour
 	quick := homenet.Here{GatewayIP: home.GatewayIP, Own: home.Own}
 	r.Quick = func() homenet.Here { return quick }
@@ -455,5 +499,397 @@ func TestStartClaimsFirst(t *testing.T) {
 	<-done
 	if got := r.log.take(); !reflect.DeepEqual(got, []string{"arp on", "lo 10.8.0.1", "lo ", "arp off"}) {
 		t.Fatalf("order %q", got)
+	}
+}
+
+// Off away from home keeps the home servers blocked: their addresses on lo, nothing carried, so an app's
+// login never goes to a device with that address on this Wi-Fi. Off at home lets them go.
+func TestOffAwayBlocks(t *testing.T) {
+	r := newRig(t, true)
+	r.SetOn(false)
+	if v := r.View(); v.Mode != Off || r.tun.up || len(r.loop.have) != 1 || !r.arp.on || len(r.relay.targets) == 0 {
+		t.Fatalf("away: mode %v tun %v lo %v arp %v", v.Mode, r.tun.up, r.loop.have, r.arp.on)
+	}
+	r.here = home
+	r.AddHome()
+	if v := r.View(); v.Mode != Off || !v.AtHome || len(r.loop.have) != 0 || r.arp.on {
+		t.Fatalf("home: %+v lo %v", v, r.loop.have)
+	}
+}
+
+// Stopped away from home with Start with Wi-Fi on, the addresses stay on lo (nothing answers on them) for
+// the next run to take over; with it off, nothing would start the app again, so they go.
+func TestStopAwayKeepsBlocked(t *testing.T) {
+	for _, auto := range []bool{true, false} {
+		r := newRig(t, true)
+		q2app := "name=Home Tunnel\nrow=network\nroot=1\n"
+		if auto {
+			q2app += "wifi=1\n"
+		}
+		os.WriteFile(filepath.Join(r.Dir, "q2app"), []byte(q2app), 0o644)
+		r.Every = time.Hour
+		ctx, stop := context.WithCancel(context.Background())
+		done := make(chan error)
+		go func() { done <- r.Run(ctx) }()
+		for i := 0; r.View().Mode != Away; i++ {
+			if i > 200 {
+				t.Fatal("never away")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		stop()
+		<-done
+		kept := len(r.loop.have) == 1 && r.arp.on
+		if kept != auto || r.relay.targets != nil || r.tun.up {
+			t.Fatalf("autostart %v: lo %v arp %v relay %v tun %v", auto, r.loop.have, r.arp.on, r.relay.targets, r.tun.up)
+		}
+	}
+}
+
+func mustAddr(s string) netip.Addr { return netip.MustParseAddr(s) }
+
+// withNames gives the rig a resolv.conf naming the Wi-Fi's name server, and a name server of its own taken
+// as listening.
+func (r *rig) withNames(t *testing.T) {
+	t.Helper()
+	r.ResolvPath = filepath.Join(t.TempDir(), "resolv.conf")
+	os.WriteFile(r.ResolvPath, []byte("nameserver 203.0.113.53 # wlan0\n"), 0o644)
+	r.DNSAddr = "127.0.0.1:0"
+	r.dnsUp = true
+}
+
+func (r *rig) resolv() string { b, _ := os.ReadFile(r.ResolvPath); return string(b) }
+
+// dnsServer is a name server on 127.0.0.1 that answers every question with no records.
+func dnsServer(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			b := append([]byte(nil), buf[:n]...)
+			b[2] |= 0x80 // a response
+			b[3] = 0x80  // recursion available, NOERROR
+			pc.WriteTo(b, from)
+		}
+	}()
+	return pc.LocalAddr().String()
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for i := 0; !cond(); i++ {
+		if i > 500 {
+			t.Fatalf("never %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Away, the home DNS server is found through the tunnel, with nothing set up: the first place that
+// answers as one, best first, a public server in the config never tried. It is kept for the next start,
+// and the Q2's names then go to the app.
+func TestFindsHomeDNS(t *testing.T) {
+	r := newRig(t, false)
+	r.withNames(t)
+	settings.Save(r.Dir, settings.Settings{Hosts: []netip.Addr{mustAddr("192.168.1.20"), mustAddr("192.168.1.30")}})
+	r.tun.route = map[string]string{"192.168.1.30:53": dnsServer(t)}
+	text := strings.Replace(cfgText, "Address = 10.8.0.2/24\n", "Address = 10.8.0.2/24\nDNS = 1.1.1.1\n", 1)
+	os.WriteFile(filepath.Join(r.root, "peer1.conf"), []byte(text), 0o644)
+	if _, err := r.Import("peer1.conf"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "found", func() bool { return r.View().Names.State == NamesOn })
+	n := r.View().Names
+	if n.DNS != netip.MustParseAddrPort("192.168.1.30:53") || n.How != HowServer || !n.Active || n.Problem != "" {
+		t.Fatalf("%+v", n)
+	}
+	if !strings.HasPrefix(r.resolv(), "nameserver 127.0.0.1 # q2-tunnel\n") {
+		t.Fatalf("resolv.conf %q", r.resolv())
+	}
+	r.tun.mu.Lock()
+	dialed := slices.Clone(r.tun.dialed)
+	r.tun.mu.Unlock()
+	if !slices.Contains(dialed, "192.168.1.20:53") || slices.Contains(dialed, "1.1.1.1:53") {
+		t.Fatalf("tried %v", dialed)
+	}
+	h := r.homeNames()
+	if h.Server != n.DNS || h.Dial == nil || !h.Inside(mustAddr("192.168.1.50")) || h.Inside(mustAddr("1.1.1.1")) ||
+		h.Inside(mustAddr("10.8.0.2")) || h.Inside(mustAddr("172.16.0.5")) || h.OnHome {
+		t.Fatalf("%+v", h)
+	}
+	next := &App{Dir: r.Dir}
+	next.loadKept()
+	if next.kept.Server != n.DNS || next.kept.How != HowServer {
+		t.Fatalf("kept %+v", next.kept)
+	}
+}
+
+// Where the home DNS server may be, best first: the config's DNS line, a home Wi-Fi's own name servers,
+// the home servers; each once, private and carried by the tunnel, never the tunnel's own address.
+func TestCandidates(t *testing.T) {
+	c, err := conf.Parse(strings.Replace(cfgText, "Address = 10.8.0.2/24\n", "Address = 10.8.0.2/24\nDNS = 1.1.1.1, 192.168.1.2, 10.8.0.2\n", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := settings.Settings{Hosts: []netip.Addr{mustAddr("192.168.1.20"), mustAddr("172.16.0.5")},
+		Homes: []homenet.Network{{SSID: "Home", Gateway: home.Gateway, DNS: []netip.Addr{mustAddr("192.168.1.1"), mustAddr("192.168.1.2")}}}}
+	var got []string
+	for _, x := range candidates(s, c) {
+		got = append(got, x.Addr.String()+" "+x.How)
+	}
+	want := []string{"192.168.1.2:53 config", "192.168.1.1:53 wifi", "10.8.0.1:53 server", "192.168.1.20:53 server"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%q", got)
+	}
+}
+
+// On a saved home Wi-Fi, the private name servers it hands out are noted on it; a public one isn't.
+func TestHomeWifiDNSNoted(t *testing.T) {
+	r := newRig(t, true)
+	r.withNames(t)
+	os.WriteFile(r.ResolvPath, []byte("nameserver 192.168.1.1 # wlan0\nnameserver 203.0.113.53 # wlan0\n"), 0o644)
+	r.here = home
+	r.AddHome()
+	if h := settings.Load(r.Dir).Homes[0]; !slices.Equal(h.DNS, []netip.Addr{mustAddr("192.168.1.1")}) {
+		t.Fatalf("%+v", h)
+	}
+}
+
+// What home names do, here and now.
+func TestNamesStates(t *testing.T) {
+	r := newRig(t, true)
+	r.withNames(t)
+	r.SetNamesOn(false)
+	if n := r.View().Names; n.State != NamesOff || n.Active || r.resolv() != "nameserver 203.0.113.53 # wlan0\n" {
+		t.Fatalf("off: %+v", n)
+	}
+	r.SetNamesOn(true) // 10.8.0.1, the one place to look, doesn't answer
+	waitFor(t, "none found", func() bool { return r.View().Names.State == NamesNone })
+	if n := r.View().Names; n.Tried != 1 || n.Active {
+		t.Fatalf("none: %+v", n)
+	}
+	r.SetHomeDNS("192.168.1.10:5335")
+	if n := r.View().Names; n.State != NamesOn || n.How != HowSet || !n.Active || r.homeNames().Server.Port() != 5335 {
+		t.Fatalf("typed: %+v", n)
+	}
+	r.SetOn(false) // away: paused, and with no names to keep from this Wi-Fi, out of the way
+	if n := r.View().Names; n.State != NamesPaused || n.Active || r.homeNames().Dial != nil {
+		t.Fatalf("paused: %+v", n)
+	}
+	r.Learn("nas.lan", []netip.Addr{mustAddr("192.168.1.20")})
+	r.Reconcile()
+	if n := r.View().Names; !n.Active {
+		t.Fatalf("paused with a name to keep from this Wi-Fi: %+v", n)
+	}
+	r.SetOn(true)
+	r.here = home
+	r.AddHome()
+	r.SetHomeDNS("192.168.1.1")
+	os.WriteFile(r.ResolvPath, []byte("nameserver 192.168.1.1 # wlan0\n"), 0o644)
+	r.Reconcile()
+	if n := r.View().Names; n.State != NamesWifi || n.Active || !r.homeNames().OnHome {
+		t.Fatalf("at home: %+v", n)
+	}
+	r.heard(netip.MustParseAddrPort("192.168.1.1:53"), false)
+	os.WriteFile(r.ResolvPath, []byte("nameserver 203.0.113.53 # wlan0\n"), 0o644)
+	r.Reconcile()
+	if n := r.View().Names; n.State != NamesOn || !strings.HasPrefix(n.Problem, "No answer from your home DNS server, 192.168.1.1") {
+		t.Fatalf("not answering: %+v", n)
+	}
+}
+
+// Away, a look that finds nothing before the tunnel has shaken hands doesn't take the known server as
+// not answering; after a handshake, it does.
+func TestLookBeforeHandshake(t *testing.T) {
+	r := newRig(t, true)
+	r.withNames(t)
+	settings.Save(r.Dir, settings.Settings{Hosts: []netip.Addr{mustAddr("192.168.1.30")}})
+	server := netip.MustParseAddrPort("192.168.1.30:53")
+	r.kept = kept{Server: server, How: HowServer} // from the last run; nothing answers now
+	r.Reconcile()
+	r.looks.Wait()
+	if n := r.View().Names; n.State != NamesOn || n.Problem != "" || n.DNS != server {
+		t.Fatalf("before a handshake: %+v", n)
+	}
+	r.tun.mu.Lock()
+	r.tun.st.LastHandshake = time.Now()
+	r.tun.mu.Unlock()
+	r.mu.Lock()
+	r.find.again = true
+	r.mu.Unlock()
+	r.Reconcile()
+	r.looks.Wait()
+	r.Reconcile()
+	if n := r.View().Names; n.State != NamesOn || !strings.HasPrefix(n.Problem, "No answer from your home DNS server, 192.168.1.30") ||
+		!strings.HasSuffix(n.Problem, "let it answer the tunnel's too") {
+		t.Fatalf("after a handshake: %+v", n)
+	}
+}
+
+// A name the home DNS server placed at home has its addresses carried away from home (the tunnel
+// willing), at once; it's kept on the card for the next start, until placed elsewhere, forgotten, or
+// unasked for 30 days.
+func TestKnownNames(t *testing.T) {
+	r := newRig(t, true)
+	now := time.Now()
+	r.Now = func() time.Time { return now }
+	r.Reconcile()
+	r.Learn("nas.lan", []netip.Addr{mustAddr("192.168.1.20"), mustAddr("172.16.0.9")})
+	if !slices.Contains(r.loop.have, mustAddr("192.168.1.20")) {
+		t.Fatalf("not on lo before the answer: %v", r.loop.have)
+	}
+	r.Learn("music.home.example.com", []netip.Addr{mustAddr("192.168.1.20")})
+	r.Reconcile()
+	v := r.View()
+	if len(v.Known) != 2 || v.Known[0].Name != "music.home.example.com" || len(v.Known[1].Addrs) != 2 {
+		t.Fatalf("known %+v", v.Known)
+	}
+	if !slices.ContainsFunc(v.Skipped, func(k Skip) bool { return k.Addr == mustAddr("172.16.0.9") }) {
+		t.Fatalf("an address the tunnel doesn't carry was claimed: %+v", v.Skipped)
+	}
+	next := &App{Dir: r.Dir, Now: r.Now}
+	next.loadKept()
+	if !next.knownHome("nas.lan") || !next.knownHome("music.home.example.com") {
+		t.Fatalf("not kept: %+v", next.kept)
+	}
+	r.Unlearn("music.home.example.com")
+	if err := r.ForgetName("nowhere.lan"); err == nil {
+		t.Fatal("forgot a name not known")
+	}
+	now = now.Add(29 * 24 * time.Hour)
+	r.Reconcile()
+	if len(r.View().Known) != 1 || !slices.Contains(r.loop.have, mustAddr("192.168.1.20")) {
+		t.Fatalf("known %+v lo %v", r.View().Known, r.loop.have)
+	}
+	now = now.Add(2 * 24 * time.Hour)
+	r.Reconcile()
+	if len(r.View().Known) != 0 || slices.Contains(r.loop.have, mustAddr("192.168.1.20")) {
+		t.Fatalf("kept past its time: %+v %v", r.View().Known, r.loop.have)
+	}
+	for i := 0; i < nameCap+3; i++ {
+		now = now.Add(time.Minute)
+		r.Learn(fmt.Sprintf("n%d.lan", i), []netip.Addr{mustAddr("192.168.1.20")})
+	}
+	if r.knownHome("n0.lan") || !r.knownHome(fmt.Sprintf("n%d.lan", nameCap+2)) {
+		t.Fatal("past the cap, the oldest didn't go")
+	}
+}
+
+// The name server reaches the home DNS server directly at home, through the tunnel away, and not at all
+// while off.
+func TestNamesDialer(t *testing.T) {
+	r := newRig(t, true)
+	r.Reconcile()
+	if r.namesDialer(Away) == nil || r.namesDialer(Off) != nil || r.namesDialer(NotSetUp) != nil {
+		t.Fatal("dialers")
+	}
+	r.namesDialer(Away)(context.Background(), "udp", "192.168.1.20:53")
+	if !slices.Contains(r.tun.dialed, "192.168.1.20:53") {
+		t.Fatal("away, the home DNS server wasn't asked through the tunnel")
+	}
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer l.Close()
+	if c, err := r.namesDialer(Home)(context.Background(), "tcp", l.Addr().String()); err != nil {
+		t.Fatalf("at home the dial isn't direct: %v", err)
+	} else {
+		c.Close()
+	}
+}
+
+// With home names on and a home DNS server, the app's name server goes first in resolv.conf; with them
+// off, and at a stop, the file is as the DHCP client wrote it.
+func TestResolvConf(t *testing.T) {
+	r := newRig(t, true)
+	r.ResolvPath = filepath.Join(t.TempDir(), "resolv.conf")
+	os.WriteFile(r.ResolvPath, []byte("nameserver 203.0.113.53 # wlan0\n"), 0o644)
+	r.DNSAddr = "127.0.0.1:0"
+	r.Every = time.Hour
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- r.Run(ctx) }()
+	waitFor(t, "away", func() bool { return r.View().Mode == Away })
+	if r.resolv() != "nameserver 203.0.113.53 # wlan0\n" {
+		t.Fatalf("changed without a home DNS server: %q", r.resolv())
+	}
+	if _, err := r.SetHomeDNS("192.168.1.10:5335"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(r.resolv(), "nameserver 127.0.0.1 # q2-tunnel\n") || !r.View().Names.Active {
+		t.Fatalf("on: %q %+v", r.resolv(), r.View().Names)
+	}
+	if got := r.wifiDNS(); len(got) != 1 || got[0] != netip.MustParseAddrPort("203.0.113.53:53") {
+		t.Fatalf("the Wi-Fi's servers: %v", got)
+	}
+	r.SetNamesOn(false)
+	if r.resolv() != "nameserver 203.0.113.53 # wlan0\n" || r.View().Names.Active {
+		t.Fatalf("off: %q", r.resolv())
+	}
+	r.SetNamesOn(true)
+	stop()
+	<-done
+	if r.resolv() != "nameserver 203.0.113.53 # wlan0\n" {
+		t.Fatalf("after the stop: %q", r.resolv())
+	}
+}
+
+// Keepalive off reaches the tunnel as a config without PersistentKeepalive; back to the config's, it's back.
+func TestKeepaliveOff(t *testing.T) {
+	r := newRig(t, true)
+	r.Reconcile()
+	if r.tun.cfg.Peers[0].Keepalive != 25 {
+		t.Fatalf("keepalive %d", r.tun.cfg.Peers[0].Keepalive)
+	}
+	r.SetKeepalive("off")
+	if r.tun.cfg.Peers[0].Keepalive != 0 {
+		t.Fatal("still kept alive")
+	}
+	if c := r.View().Config; c.Peers[0].Keepalive != 25 {
+		t.Fatal("the kept config itself was changed")
+	}
+	r.SetKeepalive("")
+	if r.tun.cfg.Peers[0].Keepalive != 25 {
+		t.Fatal("not back")
+	}
+	if err := r.SetKeepalive("sometimes"); err == nil {
+		t.Fatal("nonsense taken")
+	}
+}
+
+// An open Wi-Fi can't be saved as home, and a home saved without its security (an earlier version) gets
+// it when the Q2 is next on it.
+func TestHomeSecurity(t *testing.T) {
+	r := newRig(t, true)
+	r.here = homenet.Here{Network: homenet.Network{SSID: "Free", Gateway: "12:12:12:12:12:12", Security: "NONE"}}
+	if _, err := r.AddHome(); err == nil || !strings.Contains(err.Error(), "open Wi-Fi") {
+		t.Fatalf("an open Wi-Fi saved as home: %v", err)
+	}
+	settings.Save(r.Dir, settings.Settings{Homes: []homenet.Network{{SSID: "Home", Gateway: home.Gateway}}})
+	r.here = homenet.Here{Network: homenet.Network{SSID: "Home", Gateway: home.Gateway, Security: "WPA2-PSK"}}
+	r.Reconcile()
+	if h := settings.Load(r.Dir).Homes[0]; h.Security != "WPA2-PSK" || r.View().Mode != Home {
+		t.Fatalf("%+v, mode %v", h, r.View().Mode)
+	}
+}
+
+// A stop puts resolv.conf back at once, even while a reconcile holds the app (one waiting on the tunnel,
+// say): the launcher KILLs the app 2 s after its TERM.
+func TestStopRestoresResolvConfAtOnce(t *testing.T) {
+	r := newRig(t, true)
+	r.ResolvPath = filepath.Join(t.TempDir(), "resolv.conf")
+	os.WriteFile(r.ResolvPath, []byte("nameserver 127.0.0.1 # q2-tunnel\nnameserver 203.0.113.53 # wlan0\n"), 0o644)
+	r.recon.Lock() // a reconcile still running
+	defer r.recon.Unlock()
+	r.release()
+	if b, _ := os.ReadFile(r.ResolvPath); string(b) != "nameserver 203.0.113.53 # wlan0\n" {
+		t.Fatalf("%q", b)
 	}
 }
