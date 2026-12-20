@@ -25,10 +25,10 @@ carries its connections home. On your home Wi-Fi it stands aside and the app con
 - **Home names, with nothing to set up.** If your home has its own DNS server (your router, Pi-hole,
   AdGuard Home, Unbound, or any other), Home Tunnel finds it: the one in your tunnel config, the one your
   home Wi-Fi hands out, or one of your home servers that answers DNS. Each name the Q2 looks up is asked
-  of it first, directly at home and through the tunnel away. A name it answers with a home address (a
-  router's `nas.lan`, a local record such as `music.home.example.com`, or a public name that points home)
-  then works on the Q2 at home and away, its address carried through the tunnel by itself. Other names
-  are looked up through the Wi-Fi's DNS, as before. Without a home DNS server, Home Names stays out of
+  of it first, directly at home and through the tunnel away. A name it answers with an address on your
+  home network (a router's `nas.lan`, a local record such as `music.home.example.com`, or a public name
+  that points home) then works on the Q2 at home and away, its address carried through the tunnel by
+  itself. Other names are looked up through the Wi-Fi's DNS, as before. Without a home DNS server, Home Names stays out of
   the way; **Home Names → DNS Server** takes one by hand if it isn't found.
 - **Check Connection** tries each server on each port and lists which answer.
 - **Status bar icon** while away: lit when the tunnel is connected, grey while not.
@@ -64,6 +64,11 @@ Then, on another Wi-Fi, **Check Connection** should say it reached your server t
 - **Where the home DNS server is looked for.** Only private addresses your tunnel carries: the config's
   `DNS` line, the DNS servers your saved home Wi-Fi hands out (noted while you're on it), and your home
   servers. Elsewhere, type it under **Home Names → DNS Server**, with its port if it isn't 53.
+- **What counts as your home network.** A name is a home name when your home DNS server answers it with
+  an address in a private range your tunnel config names, or in the same /24 as one of your home servers
+  or your home DNS server: not any private address, so a public name that points at one can't send the
+  Q2's requests somewhere on your home network. A home server on another range: add one of its addresses
+  under **Home Servers**. At most 8 new names are taken in 10 minutes, and 32 are kept.
 - **Your home DNS server must answer the tunnel.** Away from home it's asked from the Q2's tunnel address
   (`10.8.0.x`, say). Many setups need nothing, as the server sees the tunnel as its own network. If Home
   Names says it doesn't answer, let it answer the tunnel's addresses too: Pi-hole's **Permit all
@@ -105,11 +110,19 @@ Home Tunnel runs as **root** (`root=1`), because it changes the Q2's network set
   turned off. Each name is asked of your home DNS server first; one it doesn't place at home goes to the
   Wi-Fi's own name servers unchanged. What it found, the server and the names it placed at home with their
   addresses, is kept in `.tunnel/userdata/homenames.json` so the next start knows at once.
-- Its page answers only Q2 Pod's player (root): other card apps can't turn the tunnel off or change what
-  it carries. Its log, in `/tmp`, is root's alone. When it stops (Q2 Pod stops it before the card goes to
-  a computer over USB), it copies the log's last 64 KiB to `.tunnel/userdata/last-run.log`, so a problem
-  away from home can be read there: it names your tunnel server's address and your home servers', and
-  never holds a key.
+- Its page answers only Q2 Pod's player (root), its socket root's alone from the moment it's made: other
+  card apps can't turn the tunnel off or change what it carries. Its log, in `/tmp`, is root's alone.
+  When it stops (Q2 Pod stops it before the card goes to a computer over USB), it copies the log's last
+  64 KiB to `.tunnel/userdata/last-run.log`, so a problem away from home can be read there: it names your
+  home servers' addresses, hides public ones (your home's own), and never holds a key.
+- Another app can leave a link in `/tmp`, and the Q2 doesn't refuse to write through one there, nor on a
+  card that holds them (NTFS). So Home Tunnel never writes through a link: its files are made new and
+  renamed into place, its launcher's go in `/tmp/q2-tunnel.d`, a folder only root can use, and what it
+  reads back from `/tmp` (the ARP values above) must be root's alone, its values the ones a Q2 has.
+- Its name server and relay take a bounded number of requests at once, and the files it reads from the
+  card a bounded size, so another program can't make it take more of the Q2's memory than that.
+- Releases are built with a supported Go and its current libraries, and checked with
+  [govulncheck](https://go.dev/doc/security/vuln/) for known vulnerabilities.
 
 What the tunnel protects:
 
@@ -144,6 +157,11 @@ What it can't protect:
 - **A lost Q2 can reach your home** until you remove its peer on your tunnel server.
 - **A flood of real traffic at your home's internet connection** fills it, as it would without the
   tunnel. Only your provider can stop that.
+- **An app you install on the Q2 that means harm.** On Q2 Pod today any card app can change another's
+  files on the card, Home Tunnel's program among them, which runs as root; that holds for every root app,
+  not Home Tunnel alone. Install only apps you trust.
+- **Anyone holding the card** can read your home Wi-Fi's name, its router's address and your home names
+  (in `.tunnel/userdata`), never your keys.
 
 It undoes its changes when it stops, and a reboot clears them in any case. **Remove** in the App Store
 deletes the app's folder, its settings, and the config in internal storage; Vault deletes a config it

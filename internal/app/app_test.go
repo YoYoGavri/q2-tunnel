@@ -925,12 +925,64 @@ func TestKnownNames(t *testing.T) {
 	if len(r.View().Known) != 0 || slices.Contains(r.loop.have, mustAddr("192.168.1.20")) {
 		t.Fatalf("kept past its time: %+v %v", r.View().Known, r.loop.have)
 	}
-	for i := 0; i < nameCap+3; i++ {
-		now = now.Add(time.Minute)
-		r.Learn(fmt.Sprintf("n%d.lan", i), []netip.Addr{mustAddr("192.168.1.20")})
+}
+
+// New names are taken at most learnBurst in learnEvery; with nameCap kept, a new one only replaces one
+// unasked for a week, so a flood of new names can't push out the ones in use.
+func TestLearnLimits(t *testing.T) {
+	r := newRig(t, true)
+	now := time.Now()
+	r.Now = func() time.Time { return now }
+	r.Reconcile()
+	addr := []netip.Addr{mustAddr("192.168.1.20")}
+	for i := 0; i < learnBurst; i++ {
+		if !r.Learn(fmt.Sprintf("b%d.lan", i), addr) {
+			t.Fatalf("name %d refused within the burst", i)
+		}
 	}
-	if r.knownHome("n0.lan") || !r.knownHome(fmt.Sprintf("n%d.lan", nameCap+2)) {
-		t.Fatal("past the cap, the oldest didn't go")
+	if r.Learn("one-too-many.lan", addr) || r.knownHome("one-too-many.lan") {
+		t.Fatal("past the burst, taken")
+	}
+	if !r.Learn("b0.lan", addr) {
+		t.Fatal("a known name asked again refused")
+	}
+	now = now.Add(learnEvery) // the burst's window over
+	for i := learnBurst; i < nameCap; i++ {
+		now = now.Add(learnEvery / learnBurst)
+		if !r.Learn(fmt.Sprintf("b%d.lan", i), addr) {
+			t.Fatalf("name %d refused", i)
+		}
+	}
+	now = now.Add(learnEvery)
+	if r.Learn("new.lan", addr) {
+		t.Fatal("past the cap, a name in use pushed out")
+	}
+	now = now.Add(evictAfter)
+	r.Learn("b5.lan", addr) // asked again lately: stays
+	if !r.Learn("new.lan", addr) || !r.knownHome("b5.lan") || len(r.kept.Names) != nameCap {
+		t.Fatalf("a week on, not taken in an unasked one's place: %d kept", len(r.kept.Names))
+	}
+}
+
+// A name is a home name only when its address is in the home's ranges: the config's private ones, and
+// around the home servers and the home DNS server, not any private address the tunnel carries.
+func TestHomeRanges(t *testing.T) {
+	c, err := conf.Parse(strings.Replace(cfgText, "AllowedIPs = 10.8.0.1/32, 192.168.1.0/24", "AllowedIPs = 0.0.0.0/0, 10.8.0.0/24", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := settings.Settings{Hosts: []netip.Addr{mustAddr("192.168.2.40")}}
+	got := homeRanges(s, c, netip.MustParseAddrPort("192.168.1.2:53"))
+	want := []netip.Prefix{netip.MustParsePrefix("10.8.0.0/24"), netip.MustParsePrefix("192.168.2.0/24"), netip.MustParsePrefix("192.168.1.0/24")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%v", got)
+	}
+	in := inside(c, got)
+	for a, want := range map[string]bool{"192.168.1.150": true, "192.168.2.9": true, "10.8.0.1": true,
+		"10.0.0.5": false, "192.168.7.1": false, "172.16.0.1": false, "10.8.0.2": false, "8.8.8.8": false} {
+		if in(mustAddr(a)) != want {
+			t.Errorf("%s: %v", a, !want)
+		}
 	}
 }
 

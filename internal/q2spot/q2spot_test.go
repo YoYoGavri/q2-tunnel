@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -145,5 +146,26 @@ func TestStaleSocketReplaced(t *testing.T) {
 	}
 	if _, err := net.Dial("unix", sock); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Only root, as Q2 Pod's player runs, may connect: the socket is its owner's alone from the start.
+func TestSocketIsTheOwnersAlone(t *testing.T) {
+	if !private {
+		t.Skip("no modes to hold a socket to its owner here")
+	}
+	sock := filepath.Join(t.TempDir(), "s.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go Serve(ctx, sock, func(string, []string) Reply { return Reply{Status: "ok"} })
+	for i := 0; i < 100; i++ {
+		if _, err := os.Lstat(sock); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	fi, err := os.Lstat(sock)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("%v %v", fi.Mode(), err)
 	}
 }

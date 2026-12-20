@@ -10,11 +10,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"sync"
 	"syscall"
@@ -28,11 +30,12 @@ import (
 	"q2-tunnel/internal/q2spot"
 	"q2-tunnel/internal/relay"
 	"q2-tunnel/internal/resolvconf"
+	"q2-tunnel/internal/safefile"
 	"q2-tunnel/internal/store"
 	"q2-tunnel/internal/tunnel"
 )
 
-const version = "q2-v0.4"
+const version = "q2-v0.5"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -48,6 +51,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	logPath := fs.String("log", "/tmp/q2-tunnel.log", "the log, capped at 256 KiB (one older copy kept)")
 	resolv := fs.String("resolv", "/etc/resolv.conf", "the resolver configuration home names put our name server in")
 	dns := fs.String("dns", "127.0.0.1:53", "where the name server for home names listens")
+	crash := fs.String("crash", "", "a failed run's note, from the launcher, to add to the card's log.txt")
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -60,6 +64,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	tuneMemory(os.Getenv, debug.SetGCPercent, debug.SetMemoryLimit)
 	logf := cappedLog(*logPath, 256<<10)
 	logf("%s starting in %s", version, *dir)
+	if *crash != "" {
+		if err := noteCrash(*crash, *dir); err != nil {
+			logf("the last run's crash note: %v", err)
+		}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -124,23 +133,76 @@ func tuneMemory(getenv func(string) string, setGC func(int) int, setLimit func(i
 
 // cappedLog writes timestamped lines to path; past max bytes the file becomes path.1 and starts over.
 // It never logs keys: the config's are only ever in internal/conf and the device. It is root's alone
-// (0600): it names the home server and its addresses. From q2-tailscale.
+// (0600): it names the home server and its addresses. In /tmp, where any app can leave a link, it never
+// writes through one (internal/safefile). From q2-tailscale.
 func cappedLog(path string, max int64) func(string, ...any) {
 	var mu sync.Mutex
 	return func(format string, args ...any) {
 		mu.Lock()
 		defer mu.Unlock()
-		if fi, err := os.Stat(path); err == nil && fi.Size() > max {
+		if fi, err := os.Lstat(path); err == nil && fi.Size() > max {
 			os.Rename(path, path+".1")
 		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-		if err != nil {
-			return
-		}
-		f.Chmod(0o600) // a log an older version made readable
-		fmt.Fprintf(f, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
-		f.Close()
+		line := fmt.Sprintf("%s %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
+		safefile.Append(path, []byte(line), 0o600)
 	}
+}
+
+// cardLog is the launcher's log of failed runs on the card, and how much of it is kept.
+const (
+	cardLog     = "log.txt"
+	cardLogSize = 256 << 10
+)
+
+// noteCrash adds the launcher's note of a failed run (its stderr and exit code, in its own folder in /tmp)
+// to the card's log.txt, the last cardLogSize bytes kept, and deletes the note.
+func noteCrash(note, dir string) error {
+	b, err := safefile.ReadOwn(note, cardLogSize)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	defer os.Remove(note)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(dir, "q2app")); err != nil {
+		return nil // the app's folder is going: nothing to keep
+	}
+	path := filepath.Join(dir, cardLog)
+	old, err := safefile.Read(path, 2*cardLogSize)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		old = nil // something else there (a link, a huge file): started again
+	}
+	return safefile.WriteFile(path, tail(append(old, b...), cardLogSize), 0o644)
+}
+
+// tail is b's last n bytes, from the start of a line.
+func tail(b []byte, n int) []byte {
+	if len(b) <= n {
+		return b
+	}
+	b = b[len(b)-n:]
+	if i := bytes.IndexByte(b, '\n'); i >= 0 {
+		b = b[i+1:]
+	}
+	return b
+}
+
+// publicAddr is an IPv4 address with an optional port, in a log line.
+var publicAddr = regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}\b`)
+
+// redact hides the public IPv4 addresses in a log (the home's own, the tunnel server's) from the card's
+// copy, which anyone holding the card can read: home network and Wi-Fi addresses stay, to tell what
+// happened.
+func redact(b []byte) []byte {
+	return publicAddr.ReplaceAllFunc(b, func(m []byte) []byte {
+		a, err := netip.ParseAddr(string(m))
+		if err != nil || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() ||
+			netip.MustParsePrefix("100.64.0.0/10").Contains(a) {
+			return m
+		}
+		return []byte("(public address)")
+	})
 }
 
 // keptLog is the log the card keeps, under the app's folder, and how much of it.
@@ -157,29 +219,20 @@ func keepLog(logPath, dir string) error {
 	if _, err := os.Stat(filepath.Join(dir, "q2app")); err != nil {
 		return nil
 	}
-	b, err := os.ReadFile(logPath)
+	b, err := safefile.ReadOwn(logPath, 1<<20)
 	if err != nil {
 		return err
 	}
 	if len(b) < keptSize {
-		if old, err := os.ReadFile(logPath + ".1"); err == nil {
+		if old, err := safefile.ReadOwn(logPath+".1", 1<<20); err == nil {
 			b = append(old, b...)
-		}
-	}
-	if len(b) > keptSize {
-		b = b[len(b)-keptSize:]
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			b = b[i+1:]
 		}
 	}
 	path := filepath.Join(dir, keptLog)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path+".tmp", b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(path+".tmp", path)
+	return safefile.WriteFile(path, redact(tail(b, keptSize)), 0o644)
 }
 
 // defaultDir is the folder the binary is in: the card app's own folder.

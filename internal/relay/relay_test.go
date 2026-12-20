@@ -244,3 +244,36 @@ func TestOwnAddr(t *testing.T) {
 		}
 	}
 }
+
+// Past MaxConns at once, a connection is reset rather than carried: a program opening connections
+// without end can't take what the Q2 has of memory.
+func TestAtMostMaxConns(t *testing.T) {
+	defer func(n int32) { MaxConns = n }(MaxConns)
+	MaxConns = 1
+	r := &Relay{Dial: dialer}
+	defer r.Close()
+	srv, local := echo(t), freePort(t)
+	if errs := r.Sync([]Target{{Listen: local, Dial: srv}}); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	first, err := net.Dial("tcp", local.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	first.Write([]byte("one\n"))
+	if line, err := bufio.NewReader(first).ReadString('\n'); err != nil || line != "one\n" {
+		t.Fatalf("%q %v", line, err)
+	}
+	second, err := net.Dial("tcp", local.String())
+	if err == nil {
+		defer second.Close()
+		second.SetDeadline(time.Now().Add(2 * time.Second))
+		second.Write([]byte("two\n"))
+		if line, err := bufio.NewReader(second).ReadString('\n'); err == nil {
+			t.Fatalf("carried past the cap: %q", line)
+		} else if errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal("left open past the cap")
+		}
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"q2-tunnel/internal/conf"
+	"q2-tunnel/internal/safefile"
 	"q2-tunnel/internal/vault"
 )
 
@@ -88,7 +89,7 @@ const (
 )
 
 func (s Store) mark() string {
-	b, _ := os.ReadFile(s.sealedMark())
+	b, _ := safefile.Read(s.sealedMark(), 64)
 	return string(b)
 }
 
@@ -106,8 +107,8 @@ func (e *PlainText) Error() string { return "the Q2's internal storage can't tak
 // path should be (a broken /mnt/data, where Linux says ENOTDIR).
 func absent(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) }
 
-// readFile is os.ReadFile, replaced in tests.
-var readFile = os.ReadFile
+// readFile reads a kept config, never through a link (an NTFS card can hold one), replaced in tests.
+var readFile = func(path string) ([]byte, error) { return safefile.Read(path, conf.MaxSize) }
 
 // within runs f, giving up after wait with vault.ErrUnavailable (f still ends in its own time).
 func within[T any](wait time.Duration, f func() (T, error)) (T, error) {
@@ -305,15 +306,13 @@ func (s Store) ImportOnCard(path string) (*conf.Config, Where, error) {
 
 // read reads a config file and checks it.
 func read(path string) ([]byte, *conf.Config, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	if fi.Size() > conf.MaxSize {
+	b, err := safefile.Read(path, conf.MaxSize)
+	switch {
+	case errors.Is(err, safefile.ErrTooBig):
 		return nil, nil, errors.New("too big to be a tunnel config")
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
+	case errors.Is(err, safefile.ErrNotOurs):
+		return nil, nil, errors.New("not a plain file")
+	case err != nil:
 		return nil, nil, err
 	}
 	c, err := conf.Parse(string(b))
@@ -342,17 +341,15 @@ func fileExists(path string) bool {
 // private key. The card's controller may still keep an older copy of the blocks it remapped, so the
 // file on the computer it came from, and the server, stay the places to trust.
 func scrub(path string) {
-	fi, err := os.Stat(path)
+	f, err := safefile.OpenExisting(path) // never a link: it would zero whatever it points to
 	if err != nil {
 		return
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		return
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil {
+		f.Write(make([]byte, fi.Size()))
+		f.Sync()
 	}
-	f.Write(make([]byte, fi.Size()))
-	f.Sync()
-	f.Close()
 }
 
 // Forget deletes the kept config from internal storage and the card, and marks one sealed in Vault for
@@ -395,16 +392,5 @@ func Candidates(root string) []string {
 	return out
 }
 
-// writeWhole writes b to path, readable by its owner only, through a .tmp renamed into place.
-func writeWhole(path string, b []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
-}
+// writeWhole writes b to path whole, readable by its owner only, never through a link: internal/safefile.
+func writeWhole(path string, b []byte) error { return safefile.WriteFile(path, b, 0o600) }

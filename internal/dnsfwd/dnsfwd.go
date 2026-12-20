@@ -46,14 +46,16 @@ func (h Home) reachable() bool { return h.Server.IsValid() && h.Dial != nil && h
 
 // Server answers DNS on UDP and TCP.
 type Server struct {
-	Home     func() Home                           // read for each question
-	Upstream func() []netip.AddrPort               // the Wi-Fi's name servers, read for each question
-	Known    func(name string) []netip.Addr        // where the home server placed name last; nil: not at home
-	Learn    func(name string, addrs []netip.Addr) // it placed name at home, at addrs
-	Unlearn  func(name string)                     // it placed a known name elsewhere, or knows it no more
-	Health   func(server netip.AddrPort, ok bool)  // after each question asked of it: whether it answered
-	Timeout  time.Duration                         // each server's wait; 2 s when 0, twice that for a known home name
+	Home     func() Home                                // read for each question
+	Upstream func() []netip.AddrPort                    // the Wi-Fi's name servers, read for each question
+	Known    func(name string) []netip.Addr             // where the home server placed name last; nil: not at home
+	Learn    func(name string, addrs []netip.Addr) bool // it placed name at home, at addrs; false: not taken, so not home
+	Unlearn  func(name string)                          // it placed a known name elsewhere, or knows it no more
+	Health   func(server netip.AddrPort, ok bool)       // after each question asked of it: whether it answered
+	Timeout  time.Duration                              // each server's wait; 2 s when 0, twice that for a known home name
 
+	slots     chan struct{} // a UDP question being answered takes one (maxUDP)
+	tcpSlots  chan struct{} // a TCP connection being served takes one (maxTCP)
 	mu        sync.Mutex
 	server    netip.AddrPort       // the home server the two below are about
 	elsewhere map[string]time.Time // names it placed elsewhere lately, until when that holds
@@ -71,9 +73,18 @@ const (
 	quietFor      = 30 * time.Second
 )
 
+// How many UDP questions are answered at once, and TCP connections served: past them, a question is
+// dropped (the asking app asks again) and a connection closed, so a program asking without end can't take
+// what the Q2 has of memory.
+const (
+	maxUDP = 32
+	maxTCP = 8
+)
+
 // Start listens on addr (UDP and TCP) and serves until ctx ends; its error is the listen's (the port
 // taken by another app's name server, say).
 func (s *Server) Start(ctx context.Context, addr string) error {
+	s.slots, s.tcpSlots = make(chan struct{}, maxUDP), make(chan struct{}, maxTCP)
 	pc, err := net.ListenPacket("udp", addr)
 	if err != nil {
 		return err
@@ -105,8 +116,14 @@ func (s *Server) serveUDP(pc net.PacketConn) {
 		if err != nil {
 			return
 		}
+		select {
+		case s.slots <- struct{}{}:
+		default:
+			continue // too many at once: dropped
+		}
 		q := append([]byte(nil), buf[:n]...)
 		go func() {
+			defer func() { <-s.slots }()
 			if out := s.answer(q); out != nil {
 				pc.WriteTo(out, from)
 			}
@@ -120,7 +137,14 @@ func (s *Server) serveTCP(l net.Listener) {
 		if err != nil {
 			return
 		}
+		select {
+		case s.tcpSlots <- struct{}{}:
+		default:
+			c.Close() // too many at once
+			continue
+		}
 		go func() {
+			defer func() { <-s.tcpSlots }()
 			defer c.Close()
 			c.SetDeadline(time.Now().Add(10 * time.Second))
 			for {
@@ -290,10 +314,7 @@ func (s *Server) sort(home Home, name string, out []byte) placement {
 			in = append(in, a)
 		}
 	}
-	if len(in) > 0 {
-		if s.Learn != nil {
-			s.Learn(name, in)
-		}
+	if len(in) > 0 && (s.Learn == nil || s.Learn(name, in)) {
 		return atHome
 	}
 	if s.Unlearn != nil && s.Known != nil && len(s.Known(name)) > 0 {

@@ -25,12 +25,13 @@ while [ "$i" -lt "$tries" ]; do
 			for a in $(ip -4 addr show dev lo 2>/dev/null | awk '$NF == "lo:q2tun" {print $2}'); do
 				ip addr del "$a" dev lo
 			done
-			if [ -f /tmp/q2-tunnel.arp ]; then
+			f=/tmp/q2-tunnel.arp
+			if [ -f "$f" ] && [ ! -L "$f" ] && set -- $(ls -ln "$f") && [ "$1" = -rw------- ] && [ "$3" = "$(id -u)" ]; then
 				while IFS='=' read -r k v; do
-					case $k in arp_ignore | arp_announce) echo "$v" >"/proc/sys/net/ipv4/conf/all/$k" ;; esac
-				done </tmp/q2-tunnel.arp
-				rm -f /tmp/q2-tunnel.arp
+					case "$k=$v" in arp_ignore=[0-3] | arp_announce=[0-2]) echo "$v" >"/proc/sys/net/ipv4/conf/all/$k" ;; esac
+				done <"$f"
 			fi
+			rm -f "$f"
 		}
 		exit 0
 	fi

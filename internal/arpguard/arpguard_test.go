@@ -3,6 +3,7 @@ package arpguard
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -76,5 +77,45 @@ func TestOffPutsBackAnEarlierRunsValues(t *testing.T) {
 	}
 	if read("arp_ignore") != "0" || read("arp_announce") != "0" {
 		t.Fatalf("%s %s", read("arp_ignore"), read("arp_announce"))
+	}
+}
+
+// Values a file in /tmp says to put back are taken only when they are the ones a Q2 has before a guard:
+// arp_ignore 8 would cut it off its Wi-Fi, and is left as the guard set it.
+func TestRecoverPutsBackOnlyUsualValues(t *testing.T) {
+	g, read := proc(t, "1", "2")
+	os.WriteFile(g.Save, []byte("arp_ignore=8\narp_announce=1\narp_filter=1\narp_ignore=02\n"), 0o600)
+	if err := g.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if read("arp_ignore") != "1" || read("arp_announce") != "1" {
+		t.Fatalf("%s %s", read("arp_ignore"), read("arp_announce"))
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(g.Save), "arp_filter")); err == nil {
+		t.Fatal("a setting it doesn't keep was written")
+	}
+}
+
+// A saved file that isn't the guard's own (a link, one anyone may write) isn't gone by, and goes.
+func TestRecoverRefusesAFileNotItsOwn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no owner, modes or links to check here")
+	}
+	g, read := proc(t, "1", "2")
+	os.WriteFile(g.Save, []byte("arp_ignore=0\narp_announce=0\n"), 0o666)
+	os.Chmod(g.Save, 0o666)
+	g.Recover()
+	if read("arp_ignore") != "1" || read("arp_announce") != "2" {
+		t.Fatalf("another's file gone by: %s %s", read("arp_ignore"), read("arp_announce"))
+	}
+	if _, err := os.Lstat(g.Save); err == nil {
+		t.Fatal("left")
+	}
+	planted := filepath.Join(t.TempDir(), "planted")
+	os.WriteFile(planted, []byte("arp_ignore=0\n"), 0o600)
+	os.Symlink(planted, g.Save)
+	g.Recover()
+	if read("arp_ignore") != "1" {
+		t.Fatal("gone by through a link")
 	}
 }

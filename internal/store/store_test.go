@@ -319,3 +319,24 @@ func TestScrub(t *testing.T) {
 	}
 	scrub(filepath.Join(t.TempDir(), "missing.conf")) // nothing to do, no error
 }
+
+// A .conf that is a link (a card that holds them: NTFS) is refused, and nothing it points to is zeroed;
+// a kept config that is a link is never zeroed through it either.
+func TestLinksRefused(t *testing.T) {
+	s, _ := card(t, "x.conf", good)
+	elsewhere := filepath.Join(t.TempDir(), "secret.conf")
+	os.WriteFile(elsewhere, []byte(good), 0o600)
+	path := filepath.Join(filepath.Dir(s.Card), "linked.conf")
+	if err := os.Symlink(elsewhere, path); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+	if _, _, err := s.Import(path); err == nil || !strings.Contains(err.Error(), "not a plain file") {
+		t.Fatalf("%v", err)
+	}
+	os.MkdirAll(filepath.Join(s.Card, "userdata"), 0o755)
+	os.Symlink(elsewhere, s.onCard())
+	s.Forget()
+	if b, _ := os.ReadFile(elsewhere); string(b) != good {
+		t.Fatalf("zeroed through a link: %q", b)
+	}
+}

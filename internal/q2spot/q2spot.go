@@ -195,13 +195,21 @@ func answer(c net.Conn, h Handler) {
 // ctx ends, then removes the socket.
 func Serve(ctx context.Context, socket string, h Handler) error {
 	os.Remove(socket)
-	l, err := net.Listen("unix", socket)
+	// Connecting takes write permission on the socket: only root, as Q2 Pod's player runs, so another
+	// card app (user 1000) can't turn the tunnel off or change what it carries. It is made so from the
+	// start (the umask while it's made), not changed after, and checked.
+	l, err := listenPrivate(socket)
 	if err != nil {
 		return err
 	}
-	// Connecting takes write permission on the socket: only root, as Q2 Pod's player runs, so another
-	// card app (user 1000) can't turn the tunnel off or change what it carries.
-	os.Chmod(socket, 0o600)
+	if err := os.Chmod(socket, 0o600); err != nil {
+		l.Close()
+		return err
+	}
+	if fi, err := os.Lstat(socket); err != nil || fi.Mode().Perm()&0o077 != 0 && private {
+		l.Close()
+		return errors.New("the page's socket isn't root's alone")
+	}
 	go func() { <-ctx.Done(); l.Close() }()
 	for {
 		c, err := l.Accept()

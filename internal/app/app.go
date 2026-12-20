@@ -36,6 +36,7 @@ import (
 	"q2-tunnel/internal/loopback"
 	"q2-tunnel/internal/relay"
 	"q2-tunnel/internal/resolvconf"
+	"q2-tunnel/internal/safefile"
 	"q2-tunnel/internal/settings"
 	"q2-tunnel/internal/store"
 	"q2-tunnel/internal/tunnel"
@@ -122,18 +123,19 @@ type App struct {
 
 	recon sync.Mutex // one reconcile at a time
 
-	mu       sync.Mutex
-	cfg      *conf.Config
-	where    store.Where
-	cfgErr   string
-	view     View
-	kept     kept        // what home names found (names.go)
-	find     finder      // the look for the home DNS server
-	health   health      // whether it answered lately
-	names    dnsfwd.Home // what the name server goes by now
-	dnsUp    bool        // the name server is listening
-	dnsErr   string      // why it isn't
-	lastHere homenet.Here
+	mu        sync.Mutex
+	cfg       *conf.Config
+	where     store.Where
+	cfgErr    string
+	view      View
+	kept      kept        // what home names found (names.go)
+	learnedAt []time.Time // when new names were last taken (Learn)
+	find      finder      // the look for the home DNS server
+	health    health      // whether it answered lately
+	names     dnsfwd.Home // what the name server goes by now
+	dnsUp     bool        // the name server is listening
+	dnsErr    string      // why it isn't
+	lastHere  homenet.Here
 
 	waiting   bool      // the config is sealed in Vault, which isn't answering yet (load)
 	settling  bool      // a Vault delete is under way (settle)
@@ -985,13 +987,9 @@ func (a *App) SetWifiHold(mode string) error {
 	})
 }
 
-func writeWhole(path, text string) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(text), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
+// writeWhole writes text to path whole, never through a link: the status file is in /tmp, where any app
+// can leave one, and the card can hold them (NTFS). internal/safefile.
+func writeWhole(path, text string) error { return safefile.WriteFile(path, []byte(text), 0o644) }
 
 // knownAddrs are the known names' addresses, once each.
 func knownAddrs(known []KnownName) []netip.Addr {

@@ -3,6 +3,8 @@ package dnsfwd
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
@@ -67,15 +69,8 @@ func (f *fakeDNS) answer(q []byte, tc bool) []byte {
 
 func serve(t *testing.T, f *fakeDNS) *fakeDNS {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.addr = netip.MustParseAddrPort(pc.LocalAddr().String())
-	l, err := net.Listen("tcp", f.addr.String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	l, pc := freePair(t)
+	f.addr = netip.MustParseAddrPort(l.Addr().String())
 	t.Cleanup(func() { pc.Close(); l.Close() })
 	go func() {
 		buf := make([]byte, 1500)
@@ -120,26 +115,51 @@ const wifiAddr = "203.0.113.7" // what the Wi-Fi's server answers every name wit
 
 func homeNet(a netip.Addr) bool { return netip.MustParsePrefix("192.168.1.0/24").Contains(a) }
 
-// start serves s on a free port of 127.0.0.1, UDP and TCP, until the test ends.
+// freePair listens on 127.0.0.1 with TCP and UDP at one port number, tried at random below the ports
+// the system hands out by itself: on Windows, among those, blocks of one protocol's or the other's are
+// kept, and the two free ports of the same number are hard to come by.
+func freePair(t *testing.T) (net.Listener, net.PacketConn) {
+	t.Helper()
+	var err error
+	for i := 0; i < 50; i++ {
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(10000))
+		var l net.Listener
+		if l, err = net.Listen("tcp", addr); err != nil {
+			continue
+		}
+		var pc net.PacketConn
+		if pc, err = net.ListenPacket("udp", addr); err != nil {
+			l.Close()
+			continue
+		}
+		return l, pc
+	}
+	t.Fatal(err)
+	return nil, nil
+}
+
+// start serves s on 127.0.0.1, UDP and TCP, until the test ends.
 func start(t *testing.T, s *Server) string {
 	t.Helper()
+	l, pc := freePair(t)
+	addr := l.Addr().String()
+	l.Close()
+	pc.Close()
 	for i := 0; ; i++ {
-		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addr := pc.LocalAddr().String()
-		pc.Close()
 		ctx, cancel := context.WithCancel(context.Background())
-		err = s.Start(ctx, addr)
+		err := s.Start(ctx, addr)
 		if err == nil {
 			t.Cleanup(cancel)
 			return addr
 		}
 		cancel()
-		if i == 4 { // the UDP port free, the same TCP port taken: another
+		if i == 9 {
 			t.Fatal(err)
 		}
+		l, pc = freePair(t) // taken meanwhile: another
+		addr = l.Addr().String()
+		l.Close()
+		pc.Close()
 	}
 }
 
@@ -184,12 +204,14 @@ var direct = func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return d.DialContext(ctx, network, addr)
 }
 
-// names is the app's side: the names placed at home, and the home server's health.
+// names is the app's side: the names placed at home, and the home server's health. With full, it takes
+// no new name.
 type names struct {
 	mu      sync.Mutex
 	known   map[string][]netip.Addr
 	unknown []string
 	health  []bool
+	full    bool
 }
 
 func (n *names) Known(name string) []netip.Addr {
@@ -198,13 +220,17 @@ func (n *names) Known(name string) []netip.Addr {
 	return n.known[name]
 }
 func (n *names) has(name string) bool { return len(n.Known(name)) > 0 }
-func (n *names) Learn(name string, addrs []netip.Addr) {
+func (n *names) Learn(name string, addrs []netip.Addr) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if _, had := n.known[name]; !had && n.full {
+		return false
+	}
 	if n.known == nil {
 		n.known = map[string][]netip.Addr{}
 	}
 	n.known[name] = addrs
+	return true
 }
 func (n *names) Unlearn(name string) {
 	n.mu.Lock()
@@ -255,6 +281,18 @@ func TestHomeNamesByTheirAnswer(t *testing.T) {
 	}
 	if got := home.asked(); len(got) != 5 || len(slices.DeleteFunc(slices.Clone(got), func(q string) bool { return q != "A www.example.org." })) != 1 {
 		t.Fatalf("home asked %v: a name placed elsewhere was asked again", got)
+	}
+}
+
+// A name the app doesn't take (too many new ones lately) is answered as any other: by the Wi-Fi's server,
+// its home address never carried.
+func TestNameNotTaken(t *testing.T) {
+	home := serve(t, &fakeDNS{zone: homeZone, ttl: 300})
+	wifi := serve(t, &fakeDNS{any: wifiAddr})
+	n := names{full: true}
+	srv := start(t, server(Home{Server: home.addr, Dial: direct, Inside: homeNet}, wifi, &n))
+	if got := a(t, query(t, srv, "nas.lan.", dnsmessage.TypeA)); got != wifiAddr || n.has("nas.lan") {
+		t.Fatalf("%v, known %v", got, n.known)
 	}
 }
 

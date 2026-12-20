@@ -75,3 +75,39 @@ func TestKeepLog(t *testing.T) {
 		t.Fatalf("%d bytes, starts %q", len(b), b[:10])
 	}
 }
+
+// A failed run's note joins the card's log.txt, its last 256 KiB kept, and goes; not into a folder whose
+// app is being removed.
+func TestNoteCrash(t *testing.T) {
+	note, dir := filepath.Join(t.TempDir(), "crash"), t.TempDir()
+	os.WriteFile(note, []byte("panic: boom\nexit 2\n"), 0o600)
+	if err := noteCrash(note, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, cardLog)); err == nil {
+		t.Fatal("written into a folder without q2app")
+	}
+	os.WriteFile(filepath.Join(dir, "q2app"), []byte("name=Home Tunnel\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, cardLog), []byte(strings.Repeat("old line\n", cardLogSize/9)), 0o644)
+	os.WriteFile(note, []byte("panic: boom\nexit 2\n"), 0o600)
+	if err := noteCrash(note, dir); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, cardLog))
+	if len(b) > cardLogSize || !strings.HasSuffix(string(b), "old line\npanic: boom\nexit 2\n") || !strings.HasPrefix(string(b), "old line") {
+		t.Fatalf("%d bytes, ends %q", len(b), b[len(b)-30:])
+	}
+	if _, err := os.Stat(note); err == nil {
+		t.Fatal("the note stayed")
+	}
+}
+
+// The card's copy of the log hides public addresses (the home's own, its tunnel server's); home network,
+// Wi-Fi and tunnel addresses stay, to tell what happened.
+func TestRedact(t *testing.T) {
+	in := "away (Q2 172.20.10.3, router 172.20.10.1) · sent 296 B, server 198.51.100.7:51820, home DNS 192.168.1.20:53, tunnel 10.8.0.2, cgnat 100.64.1.2, v q2-v0.5"
+	want := "away (Q2 172.20.10.3, router 172.20.10.1) · sent 296 B, server (public address):51820, home DNS 192.168.1.20:53, tunnel 10.8.0.2, cgnat 100.64.1.2, v q2-v0.5"
+	if got := string(redact([]byte(in))); got != want {
+		t.Fatalf("%q", got)
+	}
+}

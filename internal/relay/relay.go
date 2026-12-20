@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -39,7 +40,13 @@ type Relay struct {
 	Own  func(netip.Addr) bool
 	mu   sync.Mutex
 	ls   map[netip.AddrPort]*listener
+	open atomic.Int32 // connections being carried, across the listeners
 }
+
+// MaxConns is how many connections are carried at once, across the listeners: more than the Q2's apps
+// open, and a bound on what a program that opens connections without end can take of the Q2's 128 MB.
+// One past it is reset at once.
+var MaxConns int32 = 64
 
 // Sync makes the listeners exactly targets: missing ones opened, removed ones closed with their open
 // connections, a changed target taken by the next connection. It returns the listeners that couldn't
@@ -96,7 +103,7 @@ func (r *Relay) accept(l *listener) {
 			c.Close()
 			return
 		}
-		if !r.own(c) {
+		if !r.own(c) || r.open.Load() >= MaxConns {
 			l.mu.Unlock()
 			if tc, ok := c.(*net.TCPConn); ok {
 				tc.SetLinger(0) // a reset
@@ -107,7 +114,9 @@ func (r *Relay) accept(l *listener) {
 		l.conns[c] = true
 		dial := l.dial
 		l.mu.Unlock()
+		r.open.Add(1)
 		go func() {
+			defer r.open.Add(-1)
 			r.pipe(c, dial)
 			l.mu.Lock()
 			delete(l.conns, c)

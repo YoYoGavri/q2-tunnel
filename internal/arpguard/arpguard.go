@@ -3,14 +3,21 @@
 // lo, the Q2 would claim 192.168.1.50 on a café's Wi-Fi too, taking traffic meant for whichever device
 // has it there. While the guard is on, net.ipv4.conf.all.arp_ignore is 1 (answer only for addresses on
 // the interface asked) and arp_announce 2 (ask with the interface's own address), the values before
-// kept in a file in RAM so a killed run's are put back at the next start.
+// kept in a file in RAM so a killed run's are put back at the next start. That file is in /tmp, where any
+// app can leave one: it is written never through a link and read back only when it is root's alone
+// (internal/safefile), and only the values a Q2 has before a guard are put back (arp_ignore 0 to 3,
+// arp_announce 0 to 2). Any other is left as the guard set it, which is safe: the Q2 still answers ARP for
+// its Wi-Fi address (arp_ignore 8 would cut it off its Wi-Fi).
 package arpguard
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"q2-tunnel/internal/safefile"
 )
 
 // Guard is the two settings.
@@ -21,6 +28,9 @@ type Guard struct {
 }
 
 var want = map[string]int{"arp_ignore": 1, "arp_announce": 2}
+
+// restorable is the most of each setting put back.
+var restorable = map[string]int{"arp_ignore": 3, "arp_announce": 2}
 
 func (g *Guard) dir() string {
 	if g.Dir == "" {
@@ -47,7 +57,7 @@ func (g *Guard) Set(on bool) error {
 	if g.on {
 		return nil
 	}
-	if _, err := os.Stat(g.save()); err != nil { // a killed run's values stay the ones to go back to
+	if _, err := safefile.ReadOwn(g.save(), 256); err != nil { // a killed run's values stay the ones to go back to
 		var b strings.Builder
 		for _, k := range []string{"arp_ignore", "arp_announce"} {
 			v, err := os.ReadFile(filepath.Join(g.dir(), k))
@@ -56,11 +66,7 @@ func (g *Guard) Set(on bool) error {
 			}
 			b.WriteString(k + "=" + strings.TrimSpace(string(v)) + "\n")
 		}
-		tmp := g.save() + ".tmp"
-		if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
-			return err
-		}
-		if err := os.Rename(tmp, g.save()); err != nil {
+		if err := safefile.WriteFile(g.save(), []byte(b.String()), 0o600); err != nil {
 			return err
 		}
 	}
@@ -80,17 +86,22 @@ func (g *Guard) Set(on bool) error {
 
 // Recover puts back the values a guard saved, this run's or a killed one's, and forgets them.
 func (g *Guard) Recover() error {
-	b, err := os.ReadFile(g.save())
+	b, err := safefile.ReadOwn(g.save(), 256)
+	if errors.Is(err, safefile.ErrNotOurs) { // not ours to go by (someone else's, a link): dropped
+		os.Remove(g.save())
+		return nil
+	}
 	if err != nil {
 		return nil // nothing saved
 	}
 	var first error
 	for _, line := range strings.Split(string(b), "\n") {
 		k, v, ok := strings.Cut(line, "=")
-		if _, known := want[k]; !ok || !known {
+		most, known := restorable[k]
+		if !ok || !known {
 			continue
 		}
-		if _, err := strconv.Atoi(v); err != nil {
+		if n, err := strconv.Atoi(v); err != nil || n < 0 || n > most || v != strconv.Itoa(n) {
 			continue
 		}
 		if err := os.WriteFile(filepath.Join(g.dir(), k), []byte(v+"\n"), 0o644); err != nil && first == nil {

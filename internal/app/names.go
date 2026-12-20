@@ -31,6 +31,7 @@ import (
 	"q2-tunnel/internal/conf"
 	"q2-tunnel/internal/dnsfwd"
 	"q2-tunnel/internal/loopback"
+	"q2-tunnel/internal/safefile"
 	"q2-tunnel/internal/settings"
 )
 
@@ -158,11 +159,52 @@ func candidates(s settings.Settings, c *conf.Config) []candidate {
 	return out
 }
 
-// inside is whether an address is on the home network: a private IPv4 address the tunnel carries, not
-// the tunnel's own.
-func inside(c *conf.Config) func(netip.Addr) bool {
+// inside is whether an address is on the home network: a private IPv4 address the tunnel carries, in
+// one of the home's ranges, not the tunnel's own.
+func inside(c *conf.Config, ranges []netip.Prefix) func(netip.Addr) bool {
 	own := c.LocalAddrs()
-	return func(a netip.Addr) bool { return a.Is4() && a.IsPrivate() && c.Allows(a) && !slices.Contains(own, a) }
+	return func(a netip.Addr) bool {
+		return a.Is4() && a.IsPrivate() && c.Allows(a) && !slices.Contains(own, a) &&
+			slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return p.Contains(a) })
+	}
+}
+
+// homeRanges are where the home network is, to tell a home name by its answer: the private ranges the
+// tunnel config names (AllowedIPs, and its own Address's), and the /24 around each home server and the
+// home DNS server. Not every private address: with a config that carries everything (0.0.0.0/0), a public
+// name an app is handed that points at a private address (some-address.nip.io) would otherwise have
+// the Q2's requests carried to that address on the home network.
+func homeRanges(s settings.Settings, c *conf.Config, dns netip.AddrPort) []netip.Prefix {
+	var out []netip.Prefix
+	add := func(p netip.Prefix) {
+		if p = p.Masked(); p.Addr().Is4() && privateRange(p) && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	for _, peer := range c.Peers {
+		for _, p := range peer.AllowedIPs {
+			add(p)
+		}
+	}
+	for _, p := range c.Addresses {
+		add(p)
+	}
+	for _, h := range hosts(s, c, nil) {
+		add(netip.PrefixFrom(h, 24))
+	}
+	if dns.IsValid() {
+		add(netip.PrefixFrom(dns.Addr(), 24))
+	}
+	return out
+}
+
+// privateRanges are IPv4's: 10/8, 172.16/12, 192.168/16.
+var privateRanges = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16")}
+
+// privateRange is whether every address of p is private.
+func privateRange(p netip.Prefix) bool {
+	return slices.ContainsFunc(privateRanges, func(r netip.Prefix) bool { return r.Bits() <= p.Bits() && r.Contains(p.Addr()) })
 }
 
 // namesDialer is how the name server reaches the home DNS server: directly on a home Wi-Fi, through the
@@ -206,7 +248,7 @@ func (a *App) namesNow(s settings.Settings, c *conf.Config, mode Mode, atHome bo
 		return n
 	}
 	dial := a.namesDialer(mode)
-	home = dnsfwd.Home{Dial: dial, Inside: inside(c)}
+	home = dnsfwd.Home{Dial: dial}
 	if s.HomeDNS.IsValid() {
 		n.DNS, n.How = s.HomeDNS, HowSet
 	} else {
@@ -221,6 +263,7 @@ func (a *App) namesNow(s settings.Settings, c *conf.Config, mode Mode, atHome bo
 		}
 	}
 	home.Server = n.DNS
+	home.Inside = inside(c, homeRanges(s, c, n.DNS))
 	a.mu.Lock()
 	quiet := a.health.server == n.DNS && !a.health.ok
 	a.mu.Unlock()
@@ -372,8 +415,11 @@ func (a *App) knownHome(name string) bool {
 
 // Learn takes a name the home DNS server placed at home, and its addresses there: kept, and carried
 // away from home like the home servers', until the server places it elsewhere or it goes unasked for
-// nameKeep. A new address is on lo before the answer goes back to the asking app.
-func (a *App) Learn(name string, addrs []netip.Addr) {
+// nameKeep. A new address is on lo before the answer goes back to the asking app. A new name is taken
+// at most learnBurst times in learnEvery, and, with nameCap kept, only in the place of one unasked for
+// evictAfter, so names asked in a flood can't push out the ones in use; one not taken is answered as any
+// other name (false).
+func (a *App) Learn(name string, addrs []netip.Addr) bool {
 	addrs = slices.DeleteFunc(slices.Clone(addrs), func(x netip.Addr) bool { return !loopback.Claimable(x) })
 	slices.SortFunc(addrs, netip.Addr.Compare)
 	addrs = slices.Compact(addrs)
@@ -381,12 +427,16 @@ func (a *App) Learn(name string, addrs []netip.Addr) {
 		addrs = addrs[:nameAddrs]
 	}
 	if name == "" || len(addrs) == 0 {
-		return
+		return false
 	}
 	a.mu.Lock()
 	before := a.knownAddrsLocked()
 	now := a.now()
 	k, had := a.kept.Names[name]
+	if !had && !a.roomLocked(now) {
+		a.mu.Unlock()
+		return false
+	}
 	save := !had || !slices.Equal(k.Addrs, addrs) || now.Sub(k.Seen) >= seenEvery
 	if save {
 		if a.kept.Names == nil {
@@ -404,6 +454,37 @@ func (a *App) Learn(name string, addrs []netip.Addr) {
 	if fresh {
 		a.reconcile(here, true)
 	}
+	return true
+}
+
+// Learning new names: at most learnBurst in learnEvery, and with nameCap kept, a new one only in the
+// place of one unasked for evictAfter.
+const (
+	learnBurst = 8
+	learnEvery = 10 * time.Minute
+	evictAfter = 7 * 24 * time.Hour
+)
+
+// roomLocked is whether a new name may be taken now, making room for it when one may go.
+func (a *App) roomLocked(now time.Time) bool {
+	a.learnedAt = slices.DeleteFunc(a.learnedAt, func(t time.Time) bool { return now.Sub(t) >= learnEvery })
+	if len(a.learnedAt) >= learnBurst {
+		return false
+	}
+	if len(a.kept.Names) >= nameCap {
+		var oldest string
+		for n, k := range a.kept.Names {
+			if oldest == "" || k.Seen.Before(a.kept.Names[oldest].Seen) {
+				oldest = n
+			}
+		}
+		if now.Sub(a.kept.Names[oldest].Seen) < evictAfter {
+			return false
+		}
+		delete(a.kept.Names, oldest)
+	}
+	a.learnedAt = append(a.learnedAt, now)
+	return true
 }
 
 // Unlearn forgets a name the home DNS server no longer places at home.
@@ -485,7 +566,7 @@ func (a *App) knownNow() ([]KnownName, []netip.Addr) {
 // loadKept reads namesFile; a missing or unreadable one is nothing kept.
 func (a *App) loadKept() {
 	var k kept
-	b, err := os.ReadFile(filepath.Join(a.Dir, namesFile))
+	b, err := safefile.Read(filepath.Join(a.Dir, namesFile), 64<<10)
 	if err != nil || json.Unmarshal(b, &k) != nil {
 		k = kept{}
 	}

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"q2-tunnel/internal/homenet"
+	"q2-tunnel/internal/safefile"
 )
 
 // File is the settings, under the app's card folder.
@@ -54,7 +55,7 @@ type Settings struct {
 // Load reads dir's settings; a missing or unreadable file is the defaults.
 func Load(dir string) Settings {
 	var s Settings
-	b, err := os.ReadFile(filepath.Join(dir, File))
+	b, err := safefile.Read(filepath.Join(dir, File), maxFile)
 	if err != nil || json.Unmarshal(b, &s) != nil {
 		return Settings{}
 	}
@@ -138,7 +139,7 @@ func ParsePorts(text string) ([]uint16, error) {
 
 // AutoStart is whether dir/q2app has wifi=1: Q2 Pod starts the app when Wi-Fi connects.
 func AutoStart(dir string) bool {
-	b, _ := os.ReadFile(filepath.Join(dir, "q2app"))
+	b, _ := safefile.Read(filepath.Join(dir, "q2app"), maxFile)
 	for _, line := range strings.Split(string(b), "\n") {
 		if k, v, _ := strings.Cut(strings.TrimRight(line, "\r"), "="); strings.TrimSpace(k) == "wifi" {
 			return strings.TrimSpace(v) == "1"
@@ -151,7 +152,7 @@ func AutoStart(dir string) bool {
 // were. Q2 Pod reads it at its next scan of the card's apps. From q2-tailscale (MIT).
 func SetAutoStart(dir string, on bool) error {
 	path := filepath.Join(dir, "q2app")
-	b, err := os.ReadFile(path)
+	b, err := safefile.Read(path, maxFile)
 	if err != nil {
 		return err
 	}
@@ -173,15 +174,9 @@ func SetAutoStart(dir string, on bool) error {
 	return writeWhole(path, []byte(text))
 }
 
-func writeWhole(path string, b []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
-}
+// maxFile is the most read of a settings file: far more than they hold, little against a huge one left on
+// the card by something else.
+const maxFile = 64 << 10
+
+// writeWhole writes b to path whole, never through a link (an NTFS card can hold one): internal/safefile.
+func writeWhole(path string, b []byte) error { return safefile.WriteFile(path, b, 0o644) }

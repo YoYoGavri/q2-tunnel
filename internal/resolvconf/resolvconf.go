@@ -15,6 +15,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"q2-tunnel/internal/safefile"
 )
 
 // Mark ends every line this package writes.
@@ -139,14 +141,7 @@ func Restore(path string) error {
 	return nil
 }
 
-func write(path string, b []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(b)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
+// write writes b over the file at path in place, through the link to it, as the DHCP client does: only
+// through links and into a file that are root's own, so a link another app leaves in /tmp (where
+// /etc/resolv.conf's file is) never has root write elsewhere (internal/safefile).
+func write(path string, b []byte) error { return safefile.Rewrite(path, b, 0o644) }
