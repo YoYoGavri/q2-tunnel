@@ -32,7 +32,7 @@ import (
 	"q2-tunnel/internal/tunnel"
 )
 
-const version = "q2-v0.3"
+const version = "q2-v0.4"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -65,7 +65,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	tun := &tunnel.Tunnel{Logf: logf, Resolve: wifiResolver(*resolv)}
 	a := &app.App{Tun: tun, Loop: &loopback.Manager{}, Relay: &relay.Relay{Dial: tun.Dial}, ARP: &arpguard.Guard{},
-		Here: homenet.Current, Quick: homenet.Quick, Store: store.Store{Keys: *keys, Card: *dir}, Dir: *dir,
+		Here: homenet.Current, Quick: homenet.Quick, Store: store.Store{Keys: *keys, Card: *dir, Vault: store.VaultClient{}}, Dir: *dir,
 		StatePath: *statePath, ResolvPath: *resolv, DNSAddr: *dns, Logf: logf}
 	go func() {
 		h := pages.Handler(pages.Deps{App: a, Dir: *dir, Stop: stop, Version: version})

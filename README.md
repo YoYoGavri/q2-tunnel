@@ -92,10 +92,14 @@ Home Tunnel runs as **root** (`root=1`), because it changes the Q2's network set
   so the Q2 doesn't answer for those addresses on the Wi-Fi you're on. It saves the old values in
   `/tmp/q2-tunnel.arp` and puts them back afterwards.
 - It keeps the config, with its private key, in `/mnt/data/apps/tunnel`, which only root can read. If
-  internal storage can't take it, it keeps it in `.tunnel/userdata` on the card, and the page warns that
-  anyone with the card can then use your tunnel. The `.conf` file you copied to the card is overwritten
-  with zeros before it's deleted, so a recovery tool can't find the key in the card's free space. Delete
-  the copy on your computer too: your tunnel server can always give you another.
+  internal storage can't take it, [Q2 Vault](https://github.com/js-surya/q2-vault) seals it on the card,
+  if you have Vault: Home Tunnel reads it back and compares it before anything else goes. Otherwise Set
+  Up says why and asks first: only a second press keeps it unencrypted in `.tunnel/userdata` on the card,
+  and the page then warns that anyone with the card can use your tunnel. A config an earlier version kept
+  on the card moves to internal storage, or into Vault, as soon as one of them takes it. The `.conf` file
+  you copied to the card is overwritten with zeros before it's deleted, so a recovery tool can't find the
+  key in the card's free space. Delete the copy on your computer too: your tunnel server can always give
+  you another.
 - While **Home Names** has a home DNS server, it runs a name server on `127.0.0.1:53` and puts it first
   in `/etc/resolv.conf` (lines marked `# q2-tunnel`), taking it out again when it stops or Home Names is
   turned off. Each name is asked of your home DNS server first; one it doesn't place at home goes to the
@@ -142,9 +146,10 @@ What it can't protect:
   tunnel. Only your provider can stop that.
 
 It undoes its changes when it stops, and a reboot clears them in any case. **Remove** in the App Store
-deletes the app's folder, its settings, and the config in internal storage. **Tunnel Config → Forget
-Config** deletes the config without removing the app. If the Q2 is lost, remove its peer on your
-tunnel server.
+deletes the app's folder, its settings, and the config in internal storage; Vault deletes a config it
+sealed 7 days after it sees the app gone. **Tunnel Config → Forget Config** deletes the config without
+removing the app, Vault's sealed copy included (as soon as Vault answers, if it isn't running). If the
+Q2 is lost, remove its peer on your tunnel server.
 
 Besides the tunnel itself, it sends only a DNS lookup for your server's name (to the Wi-Fi's DNS) and one
 packet to the router of the Wi-Fi you're on, to learn its MAC address. With Home Names on, the Q2's

@@ -135,6 +135,10 @@ type App struct {
 	dnsErr   string      // why it isn't
 	lastHere homenet.Here
 
+	waiting   bool      // the config is sealed in Vault, which isn't answering yet (load)
+	settling  bool      // a Vault delete is under way (settle)
+	settledAt time.Time // when the last began
+
 	saveMu sync.Mutex     // one write of namesFile at a time
 	looks  sync.WaitGroup // looks for the home DNS server under way
 
@@ -573,6 +577,10 @@ func (a *App) Run(ctx context.Context) error {
 			a.shutdown()
 			return nil
 		case <-tick.C:
+			if a.waitingForVault() {
+				a.load()
+			}
+			a.settle()
 			a.Reconcile()
 		}
 	}
@@ -604,15 +612,28 @@ func (a *App) shutdown() {
 	a.Tun.Close()
 }
 
-// load reads the kept config; the next reconcile gives it to the tunnel.
+// load reads the kept config; the next reconcile gives it to the tunnel. A config sealed in Vault while
+// Vault isn't answering yet (store.ErrWaiting) is read again each pass until it is (Run).
 func (a *App) load() {
 	c, w, err := a.Store.Load()
 	msg := ""
 	if err != nil {
 		msg = err.Error()
-		a.logf("config: %v", err)
+		if !errors.Is(err, store.ErrWaiting) {
+			a.logf("config: %v", err)
+		}
 	}
+	a.mu.Lock()
+	a.waiting = errors.Is(err, store.ErrWaiting)
+	a.mu.Unlock()
 	a.setConfig(c, w, msg)
+}
+
+// waitingForVault is whether the config is sealed in Vault, not read yet as Vault isn't answering.
+func (a *App) waitingForVault() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.waiting
 }
 
 func (a *App) setConfig(c *conf.Config, w store.Where, msg string) {
@@ -621,33 +642,86 @@ func (a *App) setConfig(c *conf.Config, w store.Where, msg string) {
 	a.mu.Unlock()
 }
 
-// Import takes the card's .conf file name (in the card's top folder) as the tunnel's config.
+// settle has Vault delete a config that was forgotten or replaced while Vault wasn't answering, away from
+// the page and the start (it can wait on Vault), one at a time, again at most every settleEvery.
+func (a *App) settle() {
+	a.mu.Lock()
+	due := !a.settling && a.now().Sub(a.settledAt) >= settleEvery && a.Store.Pending()
+	if due {
+		a.settling, a.settledAt = true, a.now()
+	}
+	a.mu.Unlock()
+	if !due {
+		return
+	}
+	go func() {
+		if err := a.Store.Settle(); err == nil {
+			a.logf("Vault's copy of the forgotten config deleted")
+		}
+		a.mu.Lock()
+		a.settling = false
+		a.mu.Unlock()
+	}()
+}
+
+// settleEvery is how often settle asks Vault again.
+const settleEvery = time.Minute
+
+// Import takes the card's .conf file name (in the card's top folder) as the tunnel's config: kept in
+// internal storage, else sealed in Vault. Neither taking it, the error is a *store.PlainText, and
+// ImportOnCard keeps it on the card in plain text if the user agrees.
 func (a *App) Import(name string) (string, error) {
+	return a.importWith(name, a.Store.Import)
+}
+
+// ImportOnCard is Import keeping the config in plain text on the card: the user agreed to it.
+func (a *App) ImportOnCard(name string) (string, error) {
+	return a.importWith(name, a.Store.ImportOnCard)
+}
+
+func (a *App) importWith(name string, keep func(string) (*conf.Config, store.Where, error)) (string, error) {
 	if name == "" || filepath.Base(name) != name || strings.HasPrefix(name, ".") {
 		return "", errors.New("no such file")
 	}
-	c, w, err := a.Store.Import(filepath.Join(filepath.Dir(a.Dir), name))
+	c, w, err := keep(filepath.Join(filepath.Dir(a.Dir), name))
 	if c == nil {
 		return "", err
 	}
+	a.mu.Lock()
+	a.waiting = false
+	a.settledAt = time.Time{}
+	a.mu.Unlock()
 	a.setConfig(c, w, "")
 	a.Reconcile()
+	a.settle()
 	msg := "Set up: " + name + " deleted from the card"
-	if err != nil {
+	switch {
+	case err != nil:
 		msg = "Set up, but " + err.Error()
+	case w == store.Vault:
+		msg = "Set up, sealed in Vault: " + name + " deleted from the card"
 	}
 	return msg, nil
 }
 
-// Forget deletes the kept config: the tunnel can't come up until another is imported.
-func (a *App) Forget() error {
+// Forget deletes the kept config: the tunnel can't come up until another is imported. The message says
+// when Vault still has to delete its sealed copy.
+func (a *App) Forget() (string, error) {
 	if err := a.Store.Forget(); err != nil {
-		return err
+		return "", err
 	}
+	a.mu.Lock()
+	a.waiting = false
+	a.settledAt = time.Time{}
+	a.mu.Unlock()
 	a.setConfig(nil, store.Nowhere, "")
 	a.forgetKept()
 	a.Reconcile()
-	return nil
+	if a.Store.Pending() {
+		a.settle()
+		return "Config forgotten. Vault deletes its sealed copy as soon as it answers", nil
+	}
+	return "Config forgotten", nil
 }
 
 // update loads the settings, changes them with f, saves them and reconciles.

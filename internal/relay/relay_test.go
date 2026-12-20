@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -164,13 +165,26 @@ func TestBindFailureReported(t *testing.T) {
 func TestDialFailureClosesFast(t *testing.T) {
 	r := &Relay{Dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("no route") }}
 	defer r.Close()
-	local := freePort(t)
-	r.Sync([]Target{{Listen: local, Dial: netip.MustParseAddrPort("100.101.1.2:443")}})
-	c, _ := net.Dial("tcp", local.String())
-	defer c.Close()
+	var local netip.AddrPort
+	for i := 0; ; i++ { // a port found free can be taken again before the relay listens on it
+		local = freePort(t)
+		if errs := r.Sync([]Target{{Listen: local, Dial: netip.MustParseAddrPort("100.101.1.2:443")}}); len(errs) == 0 {
+			break
+		} else if i == 4 {
+			t.Fatalf("errs %v", errs)
+		}
+	}
 	t0 := time.Now()
+	c, err := net.Dial("tcp", local.String())
+	if errors.Is(err, syscall.ECONNRESET) { // closed before the connect had even returned (Linux)
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
 	c.SetReadDeadline(time.Now().Add(3 * time.Second))
-	_, err := c.Read(make([]byte, 1))
+	_, err = c.Read(make([]byte, 1))
 	if err == nil || os.IsTimeout(err) || time.Since(t0) > time.Second {
 		t.Fatalf("%v after %v", err, time.Since(t0))
 	}
@@ -193,16 +207,19 @@ func TestOnlyTheQ2ItselfIsRelayed(t *testing.T) {
 		t.Fatal(errs)
 	}
 	c, err := net.Dial("tcp", local.String())
-	if err != nil {
+	switch {
+	case errors.Is(err, syscall.ECONNRESET): // reset before the connect had even returned (Linux)
+	case err != nil:
 		t.Fatal(err)
-	}
-	defer c.Close()
-	c.SetDeadline(time.Now().Add(2 * time.Second))
-	c.Write([]byte("hello\n"))
-	if line, err := bufio.NewReader(c).ReadString('\n'); err == nil {
-		t.Fatalf("relayed %q", line)
-	} else if errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatal("left open")
+	default:
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		c.Write([]byte("hello\n"))
+		if line, err := bufio.NewReader(c).ReadString('\n'); err == nil {
+			t.Fatalf("relayed %q", line)
+		} else if errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal("left open")
+		}
 	}
 	select {
 	case addr := <-dialed:

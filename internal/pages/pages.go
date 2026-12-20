@@ -10,6 +10,7 @@ package pages
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -32,7 +33,8 @@ type App interface {
 	View() app.View
 	SetOn(bool) error
 	Import(name string) (string, error)
-	Forget() error
+	ImportOnCard(name string) (string, error)
+	Forget() (string, error)
 	AddHost(string) (string, error)
 	RemoveHost(netip.Addr) error
 	AddHome() (string, error)
@@ -156,6 +158,13 @@ func Handler(d Deps) q2spot.Handler {
 			return setup(filepath.Dir(d.Dir))
 		case "import":
 			msg, err := d.App.Import(arg(0))
+			var plain *store.PlainText
+			switch {
+			case errors.As(err, &plain) && confirm("import "+arg(0)): // the second press: the user agrees
+				msg, err = d.App.ImportOnCard(arg(0))
+			case errors.As(err, &plain):
+				return say(upper(plain.Error()) + ". Press again to keep it on the card unencrypted, where anyone with the card can use your tunnel")
+			}
 			if err != nil {
 				return fail(fmt.Errorf("Can't use %s: %v", arg(0), err))
 			}
@@ -298,10 +307,11 @@ func Handler(d Deps) q2spot.Handler {
 			if !confirm("forget") {
 				return say("Press again to forget the config")
 			}
-			if err := d.App.Forget(); err != nil {
+			msg, err := d.App.Forget()
+			if err != nil {
 				return fail(err)
 			}
-			return say("Config forgotten")
+			return say(msg)
 		case "about":
 			return about(d.Version)
 		case "stop":
@@ -310,6 +320,14 @@ func Handler(d Deps) q2spot.Handler {
 		}
 		return q2spot.Reply{Status: "unsupported"}
 	}
+}
+
+// upper is s with its first letter a capital.
+func upper(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
 }
 
 // ago says how long since t, for the status row.
@@ -343,6 +361,8 @@ func status(v app.View, s settings.Settings, now time.Time) q2spot.Row {
 	st := v.Tunnel
 	own, added := servers(v, s)
 	switch {
+	case v.ConfigErr != "" && v.ConfigErr == store.ErrWaiting.Error():
+		return info("Waiting for Vault", "Your config is sealed in Vault, which isn't running yet: it starts with Wi-Fi, or open it in Library → Apps")
 	case v.ConfigErr != "":
 		return info("Can't read the saved config", v.ConfigErr)
 	case v.Mode == app.NotSetUp:
@@ -780,8 +800,11 @@ func configPage(v app.View, s settings.Settings) q2spot.Reply {
 		}
 	}
 	where := "The Q2's internal storage"
-	if v.Where == store.Card {
-		where = "The SD card"
+	switch v.Where {
+	case store.Card:
+		where = "The SD card, unencrypted"
+	case store.Vault:
+		where = "Sealed by Vault on the SD card"
 	}
 	rows := []q2spot.Row{info("Home Server", c.Peers[0].Endpoint)}
 	if len(c.Peers) > 1 {

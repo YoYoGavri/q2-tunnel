@@ -17,7 +17,7 @@ golicense() {
     echo "Home Tunnel for Q2 Pod: licences of the software in this app"
     section "q2-tunnel (this app)"
     cat "$ROOT/LICENSE"; echo; cat "$ROOT/NOTICE"
-    for app in q2-tailscale:js-surya q2-jellyfin:A4Link q2-subsonic:andsuor; do
+    for app in q2-tailscale:js-surya q2-jellyfin:A4Link q2-subsonic:andsuor q2-vault:js-surya; do
         name=${app%%:*}
         section "$name (https://github.com/${app#*:}/$name)"
         cat "$ROOT/third_party/$name/LICENSE"

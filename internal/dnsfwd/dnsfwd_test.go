@@ -120,19 +120,27 @@ const wifiAddr = "203.0.113.7" // what the Wi-Fi's server answers every name wit
 
 func homeNet(a netip.Addr) bool { return netip.MustParsePrefix("192.168.1.0/24").Contains(a) }
 
+// start serves s on a free port of 127.0.0.1, UDP and TCP, until the test ends.
 func start(t *testing.T, s *Server) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for i := 0; ; i++ {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := pc.LocalAddr().String()
+		pc.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		err = s.Start(ctx, addr)
+		if err == nil {
+			t.Cleanup(cancel)
+			return addr
+		}
+		cancel()
+		if i == 4 { // the UDP port free, the same TCP port taken: another
+			t.Fatal(err)
+		}
 	}
-	addr := pc.LocalAddr().String()
-	pc.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go s.ListenAndServe(ctx, addr)
-	time.Sleep(50 * time.Millisecond)
-	return addr
 }
 
 func query(t *testing.T, server, name string, typ dnsmessage.Type) dnsmessage.Message {

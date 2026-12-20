@@ -31,14 +31,23 @@ type fakeApp struct {
 	namesOn  *bool
 	forgot2  []string // names forgotten
 	keep     *string
+	plain    string   // Import's PlainText reason: neither internal storage nor Vault takes it
+	onCard   []string // configs kept on the card in plain text, the user agreeing
 }
 
 func (f *fakeApp) View() app.View      { return f.view }
 func (f *fakeApp) SetOn(on bool) error { return nil }
 func (f *fakeApp) Import(name string) (string, error) {
+	if f.plain != "" {
+		return "", &store.PlainText{Why: f.plain}
+	}
 	return "Set up: " + name + " deleted from the card", nil
 }
-func (f *fakeApp) Forget() error                    { f.config = true; return nil }
+func (f *fakeApp) ImportOnCard(name string) (string, error) {
+	f.onCard = append(f.onCard, name)
+	return "Set up: " + name + " deleted from the card", nil
+}
+func (f *fakeApp) Forget() (string, error)          { f.config = true; return "Config forgotten", nil }
 func (f *fakeApp) AddHost(s string) (string, error) { return "Added " + s, nil }
 func (f *fakeApp) RemoveHost(h netip.Addr) error    { f.removed = append(f.removed, h); return nil }
 func (f *fakeApp) AddHome() (string, error)         { return "Saved as a home Wi-Fi", nil }
@@ -324,6 +333,38 @@ func TestSetupListsCardConfs(t *testing.T) {
 	}
 	if got := r.h("import", []string{"Q2.conf"}); got.Message != "Set up: Q2.conf deleted from the card" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// Neither internal storage nor Vault taking the config, Set Up says why and asks: only a second press
+// within 10 s keeps it on the card unencrypted.
+func TestSetupAsksBeforePlainText(t *testing.T) {
+	r := newRig(t, app.View{Mode: app.NotSetUp}, allCaps, settings.Settings{})
+	r.app.plain = "Vault isn't installed"
+	got := r.h("import", []string{"Q2.conf"})
+	if got.Message != "The Q2's internal storage can't take it, and Vault isn't installed. Press again to keep it on the card unencrypted, where anyone with the card can use your tunnel" || len(r.app.onCard) != 0 {
+		t.Fatalf("%+v kept %v", got, r.app.onCard)
+	}
+	*r.now = r.now.Add(11 * time.Second)
+	if r.h("import", []string{"Q2.conf"}); len(r.app.onCard) != 0 {
+		t.Fatal("a press 11 s later kept it")
+	}
+	if got := r.h("import", []string{"Q2.conf"}); got.Message != "Set up: Q2.conf deleted from the card" || len(r.app.onCard) != 1 {
+		t.Fatalf("%+v kept %v", got, r.app.onCard)
+	}
+}
+
+// Where the config is kept, and the wait for Vault, as the pages say them.
+func TestVaultWording(t *testing.T) {
+	for where, want := range map[store.Where]string{store.Card: "Kept In|The SD card, unencrypted", store.Vault: "Kept In|Sealed by Vault on the SD card"} {
+		r := newRig(t, app.View{Config: cfg(t), Where: where}, allCaps, settings.Settings{})
+		if got := lines(r.h("config", nil)); !strings.Contains(got, want) {
+			t.Errorf("want %q in\n%s", want, got)
+		}
+	}
+	r := newRig(t, app.View{Mode: app.NotSetUp, Where: store.Vault, ConfigErr: store.ErrWaiting.Error()}, allCaps, settings.Settings{})
+	if got := lines(r.h("menu", nil)); !strings.Contains(got, "Waiting for Vault|Your config is sealed in Vault") || strings.Contains(got, "Warning") {
+		t.Fatalf("%s", got)
 	}
 }
 

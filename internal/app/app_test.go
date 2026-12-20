@@ -22,6 +22,7 @@ import (
 	"q2-tunnel/internal/settings"
 	"q2-tunnel/internal/store"
 	"q2-tunnel/internal/tunnel"
+	"q2-tunnel/internal/vault"
 )
 
 // log is the order things were done in, across the fakes.
@@ -353,12 +354,93 @@ func TestImportAndForget(t *testing.T) {
 	if _, err := r.Import("../secret.conf"); err == nil {
 		t.Fatal("a path outside the card's top folder was taken")
 	}
-	if err := r.Forget(); err != nil {
-		t.Fatal(err)
+	if msg, err := r.Forget(); err != nil || msg != "Config forgotten" {
+		t.Fatal(msg, err)
 	}
 	if v := r.View(); v.Config != nil || v.Mode != NotSetUp || r.tun.cfg != nil {
 		t.Fatalf("view %+v", v)
 	}
+}
+
+// slowVault is Q2 Vault for the app's tests: away until it's back, then holding what was put.
+type slowVault struct {
+	mu     sync.Mutex
+	away   bool
+	sealed []byte
+}
+
+func (v *slowVault) Installed() bool { return true }
+func (v *slowVault) Get() ([]byte, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	switch {
+	case v.away:
+		return nil, vault.ErrNoVault
+	case v.sealed == nil:
+		return nil, vault.ErrNone
+	}
+	return v.sealed, nil
+}
+func (v *slowVault) Put(b []byte) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.away {
+		return vault.ErrNoVault
+	}
+	v.sealed = append([]byte(nil), b...)
+	return nil
+}
+func (v *slowVault) Delete() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.away {
+		return vault.ErrNoVault
+	}
+	v.sealed = nil
+	return nil
+}
+
+// Internal storage refusing the config, Vault seals it. At the next start, Vault not yet running, the app
+// waits for it and takes the config as soon as it answers; Forget Config while Vault is away deletes its
+// copy once it's back.
+func TestConfigInVault(t *testing.T) {
+	r := newRig(t, false)
+	v := &slowVault{}
+	r.Store.Vault = v
+	os.MkdirAll(filepath.Dir(r.Store.Keys), 0o755)
+	os.WriteFile(r.Store.Keys, []byte("not a folder"), 0o644) // internal storage refuses it
+	os.WriteFile(filepath.Join(r.root, "peer1.conf"), []byte(cfgText), 0o644)
+	if msg, err := r.Import("peer1.conf"); err != nil || msg != "Set up, sealed in Vault: peer1.conf deleted from the card" {
+		t.Fatal(msg, err)
+	}
+	v.mu.Lock()
+	v.away = true
+	v.mu.Unlock()
+	r.setConfig(nil, store.Nowhere, "") // a new start
+	r.Every = 20 * time.Millisecond
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- r.Run(ctx) }()
+	waitFor(t, "waiting for Vault", func() bool { return r.View().ConfigErr == store.ErrWaiting.Error() })
+	v.mu.Lock()
+	v.away = false
+	v.mu.Unlock()
+	waitFor(t, "the config from Vault", func() bool { v := r.View(); return v.Config != nil && v.Where == store.Vault })
+	v.mu.Lock()
+	v.away = true
+	v.mu.Unlock()
+	if msg, err := r.Forget(); err != nil || msg != "Config forgotten. Vault deletes its sealed copy as soon as it answers" {
+		t.Fatal(msg, err)
+	}
+	r.mu.Lock()
+	r.settledAt = time.Time{}
+	r.mu.Unlock()
+	v.mu.Lock()
+	v.away = false
+	v.mu.Unlock()
+	waitFor(t, "Vault's copy deleted", func() bool { v.mu.Lock(); defer v.mu.Unlock(); return v.sealed == nil && !r.Store.Pending() })
+	stop()
+	<-done
 }
 
 // Check Connection tries every address on every port and says which answered: 443 answering doesn't
@@ -419,6 +501,7 @@ func TestKeepWifiOn(t *testing.T) {
 func TestRunUndoesAtStop(t *testing.T) {
 	r := newRig(t, true)
 	r.Every = time.Hour
+	r.view = View{} // so the wait below is for the run's own pass
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error)
 	go func() { done <- r.Run(ctx) }()
@@ -528,6 +611,7 @@ func TestStopAwayKeepsBlocked(t *testing.T) {
 		}
 		os.WriteFile(filepath.Join(r.Dir, "q2app"), []byte(q2app), 0o644)
 		r.Every = time.Hour
+		r.view = View{} // so the wait below is for the run's own pass
 		ctx, stop := context.WithCancel(context.Background())
 		done := make(chan error)
 		go func() { done <- r.Run(ctx) }()
@@ -882,8 +966,9 @@ func TestResolvConf(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error)
 	go func() { done <- r.Run(ctx) }()
-	waitFor(t, "away", func() bool { return r.View().Mode == Away })
-	if r.resolv() != "nameserver 203.0.113.53 # wlan0\n" {
+	waitFor(t, "the name server listening", func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.dnsUp })
+	r.Reconcile()
+	if r.View().Mode != Away || r.resolv() != "nameserver 203.0.113.53 # wlan0\n" {
 		t.Fatalf("changed without a home DNS server: %q", r.resolv())
 	}
 	if _, err := r.SetHomeDNS("192.168.1.10:5335"); err != nil {

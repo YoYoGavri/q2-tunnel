@@ -9,6 +9,8 @@ q2-tunnel includes or adapts:
   MAC address (internal/homenet).
 - q2-subsonic (https://github.com/andsuor/q2-subsonic), MIT, through q2-tailscale: the launcher's shape,
   the packaging and the Q2SPOT/1 framing.
+- q2-vault (https://github.com/js-surya/q2-vault), MIT: internal/vault, Q2 Vault's client, copied as is
+  from its q2-v0.5 release.
 - wireguard-go (https://git.zx2c4.com/wireguard-go), MIT, with gVisor's network stack (Apache-2.0): the
   tunnel itself. A copy is in third_party/wireguard-go, patched for the Q2's memory (PATCHED.md there).
   "WireGuard" and the "WireGuard" logo are registered trademarks of Jason A. Donenfeld. This project
